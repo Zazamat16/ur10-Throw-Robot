@@ -14,7 +14,7 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
   throw_robot/                 <- OUR package (ament_python) = git repo root (GitHub, see below)
     README.md, team.repos      <- team.repos: third-party sources for `vcs import`
     CLAUDE.md                  <- COPY of ~/ros2_ws/CLAUDE.md (keep both in sync when editing)
-    test/test_throw_logic.py   <- offline pytest: grasp check + spline maths (no sim needed)
+    test/test_throw_logic.py   <- offline pytest: grasp check, spline maths, release predictor (no sim needed)
     throw_robot/move_arm.py    <- action client, moves arm through poses from YAML
     throw_robot/throw_node.py  <- the "brain": pick -> close -> wind-up -> swing -> open mid-swing -> loop
     config/poses.yaml          <- poses for move_arm (top key must be the node name)
@@ -45,8 +45,18 @@ We reuse existing drivers; only the task logic is ours. `throw_node` is an actio
 - Startup checks simulate the splines: abort if the arm would overshoot windup/follow (need |v|*T <= 3*distance),
   if any planned speed > `arm.max_joint_velocity`, or if pan/wrist_2/wrist_3 differ between swing poses.
   Warns if |v|*T < 1.5*distance (speed peaks before release).
-- Release: on FollowJointTrajectory **feedback**, open when shoulder_lift passes
-  `release - v_shoulder_lift * gripper.latency` (either direction). Logs position + time + how late it fired.
+- Release trigger, `release.trigger` (both YAMLs, default `joint_states`):
+  - `joint_states`: helper node `throw_node_release` with its OWN SingleThreadedExecutor in a background thread
+    subscribes `/joint_states` (500 Hz) during the swing. `ReleasePredictor` (pure Python, unit-tested) takes
+    shoulder_lift position + measured velocity; open point = release - v_measured * gripper.latency. If that is
+    reached before the next message will be processed (period + processing delay), a one-shot timer fires at the
+    predicted time and sends "open". Gap over the crossing -> send immediately (logged "no prediction").
+  - `feedback` (old): FollowJointTrajectory feedback (20 Hz), open when past release - v_config * latency.
+  - Both: only arm after seeing shoulder_lift on the windup side; both swing directions.
+  - After every swing: `RELEASE ERROR` = send time - (time the arm REALLY passed the release pose, interpolated
+    from /joint_states, - latency), in ms and mrad -> same yardstick for both triggers.
+  - Mock, 2.5 rad/s (2026-12-15): joint_states +0.6..+2.8 ms (2-7 mrad), feedback +51..+52 ms (~130 mrad).
+    Prediction itself is ~0.1 ms accurate; the rest is Python timer wake-up. Lab config: +0.6 ms at 0.78 rad/s.
 - Abort (stop, leave robot where it is) on: rejected goal, arm status != SUCCEEDED or error_code != 0,
   gripper not opening, no gripper result within `gripper.timeout`. Ctrl+C cancels the running arm goal (arm holds).
 - Grasp check: `stalled=true` = ball (controller reports this as ABORTED because `allow_stalling: false` -> handled as OK);
@@ -128,8 +138,12 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - New executable = new `.py` file in `throw_robot/throw_robot/` + entry in `setup.py` `console_scripts` + rebuild.
 - YAML floats need a dot: `timing.swing: 1` is an INTEGER and the node refuses it -> write `1.0`.
 - Arm controller feedback is only 20 Hz (`action_monitor_rate: 20.0` in the UR driver's `ur_controllers.yaml`):
-  the feedback release fires 0-50 ms after the real crossing (sim: ~0.1 rad late at 2.5 rad/s). Together with the
-  10 Hz gripper this limits release precision; a latency compensation smaller than ~50 ms is lost in the jitter.
+  a feedback-based release fires up to ~50 ms late -> that's why the default trigger is `/joint_states`.
+- Mock `/joint_states`: 498 Hz (median 2.0 ms, gaps up to ~14 ms), velocities ARE filled in, ~0.5 ms after stamp.
+- rclpy `MultiThreadedExecutor` + MutuallyExclusive callback group starved the /joint_states callback to ~3-50 Hz
+  (group busy -> removed from wait set, executor only woke at our 0.1 s spin timeout). Fix: separate node +
+  own SingleThreadedExecutor spinning in a thread. Join that thread before rclpy shutdown, else
+  "terminate called without an active exception" (exit 250).
 - An INACTIVE gripper controller still ACCEPTS goals but never answers -> without a timeout the node hangs forever.
 - The scaled_joint_trajectory_controller slows/pauses with the pendant speed slider -> no timeout on arm results.
   At reduced speed the real release velocity is lower than the YAML value (latency compensation then too large).
@@ -148,7 +162,8 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - [x] Move throw_node poses/timings/action names into YAML parameters
 - [x] Feedback-based release instead of sleep
 - [ ] First real test with throw_lab.yaml: replace placeholder poses with measured ones, verify gripper action name
-- [ ] Release precision: 20 Hz feedback (+10 Hz gripper) -> raise `action_monitor_rate` (own controllers file via
-      `controllers_file:=`) and/or predict the crossing time from feedback velocity; then measure gripper latency
+- [x] Release precision on the arm side: /joint_states trigger with prediction (~1-3 ms instead of ~50 ms)
+- [ ] Gripper side: 10 Hz controller (up to 100 ms) dominates now -> ask lab supervisor about update_rate; then
+      measure gripper.latency on hardware (e.g. video, or open command vs finger position in /gripper/joint_states)
 - [x] GitHub SSH key + push `throw_robot` (pushed 2026-12-15, commit 46e97f5)
 - [ ] Open questions for lab supervisor (IMI): NUC driver setup, gripper wiring (/tmp/ttyUR vs USB), gripper action name on NUC, gripper opening speed + controller rate

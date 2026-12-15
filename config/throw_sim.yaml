@@ -18,8 +18,13 @@ throw_node:                    # must match the node name
       joint: robotiq_hande_left_finger_joint
       open_position: 0.025     # m per finger
       closed_position: 0.0
-      latency: 0.0             # s; trigger = release - v_shoulder_lift * latency (measure on hardware)
+      latency: 0.0             # s; open this long before the release pose (measure on hardware)
       timeout: 5.0             # s, abort if a gripper command gets no result (e.g. controller inactive)
+
+    release:
+      # joint_states: /joint_states (~500 Hz) + one-shot timer at the predicted crossing (precise)
+      # feedback:     FollowJointTrajectory feedback (20 Hz, fires 0-50 ms late) - old method
+      trigger: joint_states
 
     # [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3]
     # During the swing (windup/release/follow) only shoulder_lift, elbow and wrist_1 may differ.

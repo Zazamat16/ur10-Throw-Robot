@@ -7,7 +7,7 @@ from action_msgs.msg import GoalStatus
 from control_msgs.action import ParallelGripperCommand
 import pytest
 import rclpy.logging
-from throw_robot.throw_node import Abort, cubic, ThrowNode
+from throw_robot.throw_node import Abort, crossing_time, cubic, ReleasePredictor, ThrowNode
 
 
 def node_with_gripper_result(status, stalled, reached_goal, position):
@@ -56,3 +56,69 @@ def test_release_velocity_bounds():
 def test_wrong_sign_overshoots():
     _, hi, _ = cubic(0.0, 0.0, 1.0, -1.0, 1.0)
     assert hi > 1.0
+
+
+# ---------------------------------------------------------------- /joint_states release trigger
+def run_predictor(predictor, start, vel, dt=0.002, steps=1000, give_velocity=True):
+    """Feed constant-velocity samples every dt; return the first decision (or None)."""
+    for k in range(steps):
+        t = k * dt
+        decision = predictor.update(t, start + vel * t, vel if give_velocity else None)
+        if decision is not None:
+            return decision
+    return None
+
+
+@pytest.mark.parametrize('direction', [1.0, -1.0])
+def test_predicts_exact_crossing_in_both_directions(direction):
+    # from 0 towards release = direction * 1.0 at 2.5 rad/s -> crosses at t = 0.4 s
+    pred = ReleasePredictor(release=direction * 1.0, arm_threshold=direction * 1.0,
+                            direction=direction, latency=0.0)
+    t_open, predicted = run_predictor(pred, 0.0, direction * 2.5)
+    assert predicted
+    assert t_open == pytest.approx(0.4, abs=1e-9)
+
+
+def test_latency_opens_earlier_by_latency():
+    pred = ReleasePredictor(release=1.0, arm_threshold=1.0 - 2.5 * 0.05, direction=1.0, latency=0.05)
+    t_open, predicted = run_predictor(pred, 0.0, 2.5)
+    assert predicted
+    assert t_open == pytest.approx(0.4 - 0.05, abs=1e-9)
+
+
+def test_never_fires_if_swing_starts_past_the_trigger():
+    pred = ReleasePredictor(release=1.0, arm_threshold=1.0, direction=1.0, latency=0.0)
+    assert run_predictor(pred, 1.1, 2.5) is None
+    assert not pred.armed
+
+
+def test_message_gap_over_the_crossing_sends_now_marked_late():
+    pred = ReleasePredictor(release=1.0, arm_threshold=1.0, direction=1.0, latency=0.0)
+    for k in range(10):                       # 500 Hz, far away from the release pose
+        assert pred.update(k * 0.002, 0.1 + k * 0.001, 0.5) is None
+    assert pred.update(0.5, 1.05, 2.5) == (0.5, False)   # next sample is already past it
+
+
+def test_without_velocity_uses_finite_difference():
+    pred = ReleasePredictor(release=1.0, arm_threshold=1.0, direction=1.0, latency=0.0)
+    t_open, predicted = run_predictor(pred, 0.0, 2.5, give_velocity=False)
+    assert predicted
+    assert t_open == pytest.approx(0.4, abs=1e-9)
+
+
+def test_processing_delay_extends_the_horizon():
+    # crossing 3 ms after this sample: beyond one period (2 ms) ...
+    pred = ReleasePredictor(release=1.0, arm_threshold=1.0, direction=1.0, latency=0.0)
+    pred.armed = True
+    assert pred.update(0.0, 1.0 - 2.5 * 0.003, 2.5, now=0.0) is None
+    # ... but if we process it 1.5 ms late, the next one is only seen at 3.5 ms -> schedule now
+    pred = ReleasePredictor(release=1.0, arm_threshold=1.0, direction=1.0, latency=0.0)
+    pred.armed = True
+    t_open, predicted = pred.update(0.0, 1.0 - 2.5 * 0.003, 2.5, now=0.0015)
+    assert predicted and t_open == pytest.approx(0.003)
+
+
+def test_crossing_time_interpolates_both_directions():
+    assert crossing_time([(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)], 1.5, 1.0) == pytest.approx(1.5)
+    assert crossing_time([(0.0, 0.0), (1.0, -1.0)], -0.25, -1.0) == pytest.approx(0.25)
+    assert crossing_time([(0.0, 0.0), (1.0, 1.0)], 5.0, 1.0) is None

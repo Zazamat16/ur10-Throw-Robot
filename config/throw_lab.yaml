@@ -23,6 +23,11 @@ throw_node:
 
     # !!! PLACEHOLDERS copied from sim. Check every pose against the real cell (table, walls,
     # cables) on the pendant BEFORE the first run, and replace with measured joint values.
+    release:
+      # joint_states: /joint_states (~500 Hz) + one-shot timer at the predicted crossing (precise)
+      # feedback:     FollowJointTrajectory feedback (20 Hz, fires 0-50 ms late) - old method
+      trigger: joint_states
+
     # [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3]
     poses:
       pick:    [0.0, -1.57, 1.57, -1.57, -1.57, 0.0]

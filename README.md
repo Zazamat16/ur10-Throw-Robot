@@ -7,13 +7,13 @@ The drivers are existing packages (UR driver, Hand-E driver). This package only 
 
 | File | Purpose |
 |---|---|
-| `throw_robot/throw_node.py` | Throw cycle: pick → close → windup → swing → release on arm feedback → back to pick |
+| `throw_robot/throw_node.py` | Throw cycle: pick → close → windup → swing → release mid-swing → back to pick |
 | `throw_robot/move_arm.py` | Moves the arm through poses from `config/poses.yaml` (for testing poses) |
 | `config/throw_sim.yaml` | `throw_node` parameters for the simulation |
 | `config/throw_lab.yaml` | `throw_node` parameters for the real robot: slow and safe |
 | `launch/sim.launch.py` | UR10e mock hardware + fake Hand-E (under `/gripper`) + RViz |
 | `team.repos` | Third-party source packages, imported with `vcs import` |
-| `test/test_throw_logic.py` | Offline tests: grasp check and swing spline maths |
+| `test/test_throw_logic.py` | Offline tests: grasp check, swing spline maths, release predictor |
 
 ## Build
 
@@ -72,5 +72,17 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 5. **Raise speeds in small steps.** Change only `swing.release_velocity` and `timing.*`, never `arm.max_joint_velocity` first. Never use `throw_sim.yaml` on the real robot: its swing (2.5 rad/s) is faster than the UR10e shoulder can go (2.09 rad/s).
 6. **Keep `gripper.latency: 0.0`** until it has been measured.
 
-## Known limitation
-The arm controller sends feedback at only 20 Hz and the gripper runs at 10 Hz. So the release happens 0–50 ms after the trigger point, plus up to 100 ms of gripper delay. This is good enough for first tests, but not yet for accurate throws.
+## Release timing
+`release.trigger` in the YAML files chooses how the node decides when to open the gripper:
+
+- **`joint_states` (default).** The node reads `/joint_states` at about 500 Hz and checks the shoulder_lift position and velocity. If the arm will reach the open point before the next message arrives, a one-shot timer sends "open" at the predicted moment. The open point is the release pose minus `gripper.latency` × the measured velocity.
+- **`feedback`.** This is the old method: it uses the arm controller's action feedback, which arrives at only 20 Hz, so it fires up to about 50 ms late.
+
+After every swing the node logs `RELEASE ERROR`: how far the "open" command was from the moment the arm really passed the release pose (minus the latency), in ms and mrad. Measured in the simulation at 2.5 rad/s:
+
+| Trigger | Release error |
+|---|---|
+| `joint_states` | +0.6 to +2.8 ms (2–7 mrad) |
+| `feedback` | about +52 ms (about 130 mrad) |
+
+**Known limitation:** the gripper controller runs at only 10 Hz, which adds up to 100 ms before the fingers actually move. This is now the biggest timing error. `gripper.latency` can compensate for the average delay once it has been measured on the real gripper.

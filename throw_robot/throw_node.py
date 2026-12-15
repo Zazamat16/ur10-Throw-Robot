@@ -3,10 +3,13 @@
 Everything configurable comes from ROS parameters (see config/throw_sim.yaml, config/throw_lab.yaml):
     ros2 run throw_robot throw_node --ros-args --params-file <path to throw_sim.yaml>
 
-Cycle:  open -> wait -> close (grasp check) -> windup -> swing (release on feedback) -> back to pick
+Cycle:  open -> wait -> close (grasp check) -> windup -> swing (release mid-swing) -> back to pick
+Release trigger (release.trigger): 'joint_states' (default, ~500 Hz + one-shot timer at the predicted
+crossing) or 'feedback' (old: FollowJointTrajectory feedback, 20 Hz).
 Any rejected goal / failed action raises Abort: the node stops and leaves the robot where it is.
 """
 import signal
+import threading
 import time
 
 import rclpy
@@ -25,7 +28,8 @@ from trajectory_msgs.msg import JointTrajectoryPoint
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
           'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
 SWING_JOINTS = ['shoulder_lift_joint', 'elbow_joint', 'wrist_1_joint']  # only these may move in the swing
-TRIGGER_JOINT = 'shoulder_lift_joint'   # its feedback position decides when the gripper opens
+TRIGGER_JOINT = 'shoulder_lift_joint'   # its position decides when the gripper opens
+TRIGGERS = ('joint_states', 'feedback')
 POSE_NAMES = ['pick', 'windup', 'release', 'follow']
 TIMINGS = ['to_pick', 'pick_wait', 'to_windup', 'windup_hold', 'swing', 'follow']
 ZERO = [0.0] * len(JOINTS)
@@ -63,6 +67,71 @@ def cubic(p0, v0, p1, v1, duration, steps=200):
     return lo, hi, vmax
 
 
+def stamp_sec(stamp):
+    return stamp.sec + stamp.nanosec * 1e-9
+
+
+class ReleasePredictor:
+    """Decide from /joint_states samples of the trigger joint WHEN to send 'open'.
+
+    Plain Python (no ROS) so it can be unit-tested. Times are seconds on the stamp clock.
+    Open point = where the joint is `latency` seconds before it reaches the release pose,
+    i.e. release - v_measured * latency (v from the message, so it also fits a slowed-down arm).
+    """
+
+    def __init__(self, release, arm_threshold, direction, latency, period=0.002):
+        self.release = release              # release pose of the trigger joint (rad)
+        self.arm_threshold = arm_threshold  # must first be seen on the windup side of this
+        self.direction = direction          # +1 / -1: direction of the swing
+        self.latency = latency
+        self.period = period                # expected time between messages, learned (average)
+        self.armed = False
+        self.done = False
+        self.last = None                    # (stamp, position) of the previous sample
+
+    def update(self, stamp, pos, vel=None, now=None):
+        """Feed one sample. Returns None (keep waiting) or (t_open, predicted).
+
+        predicted=True:  open point comes before we will process the next message -> send at t_open.
+        predicted=False: open point already passed (e.g. message gap) -> send now, late.
+        now: time this sample is processed (same clock as stamp). The next message is processed
+        about period + (now - stamp) after this stamp, so that is the prediction horizon.
+        """
+        if self.last is not None and stamp > self.last[0]:
+            dt = stamp - self.last[0]
+            self.period += 0.05 * (dt - self.period)
+            if vel is None:                 # driver without velocities: finite difference
+                vel = (pos - self.last[1]) / dt
+        self.last = (stamp, pos)
+        if self.done or vel is None:
+            return None
+        if not self.armed:
+            # Same protection as before: never fire if the swing starts past the trigger.
+            self.armed = self.direction * (pos - self.arm_threshold) < 0.0
+            return None
+        speed = self.direction * vel                                  # > 0: moving towards release
+        to_open = self.direction * (self.release - pos) - max(speed, 0.0) * self.latency
+        if to_open <= 0.0:
+            self.done = True
+            return stamp, False
+        if speed <= 1e-6:
+            return None
+        t_open = stamp + to_open / speed
+        horizon = self.period + (max(0.0, now - stamp) if now is not None else 0.0)
+        if t_open <= stamp + horizon:
+            self.done = True
+            return t_open, True
+        return None
+
+
+def crossing_time(trace, target, direction):
+    """Interpolated time when the recorded (stamp, position) trace first passes target."""
+    for (t0, p0), (t1, p1) in zip(trace, trace[1:]):
+        if direction * (p0 - target) < 0.0 <= direction * (p1 - target):
+            return t0 + (t1 - t0) * (target - p0) / (p1 - p0)
+    return None
+
+
 class ThrowNode(Node):
     def __init__(self):
         super().__init__('throw_node')
@@ -70,10 +139,23 @@ class ThrowNode(Node):
         self.load_parameters()
         self.check_config()
 
-        # Own executor: wait() spins it in short steps, so Ctrl+C is noticed within 0.1 s.
+        # Main executor (this thread): actions + feedback. wait() spins it in 0.1 s steps (Ctrl+C).
         self.exe = SingleThreadedExecutor()
         self.exe.add_node(self)
         self.arm_send_future = None   # set while an arm goal may be running (needed to cancel it)
+
+        # Release executor (background thread): /joint_states (~500 Hz) + the one-shot release timer
+        # on a small helper node. Its own executor spins all the time, so these callbacks run while
+        # the main thread waits for the swing. (rclpy's MultiThreadedExecutor starved them to ~10 Hz.)
+        self.release_state = None     # dict while a swing is running
+        self.latest_q = None          # latest arm positions (JOINTS order) from /joint_states
+        self.release_lock = threading.Lock()
+        self.rel_node = Node('throw_node_release')
+        self.rel_node.create_subscription(JointState, self.joint_states_topic, self.on_joint_states, 50)
+        self.rel_exe = SingleThreadedExecutor()
+        self.rel_exe.add_node(self.rel_node)
+        self.rel_thread = threading.Thread(target=self.rel_exe.spin, daemon=True)
+        self.rel_thread.start()
 
         self.arm = ActionClient(self, FollowJointTrajectory, self.arm_action)
         self.gripper = ActionClient(self, ParallelGripperCommand, self.gripper_action)
@@ -107,6 +189,7 @@ class ThrowNode(Node):
         self.gripper_closed = self.param('gripper.closed_position', 0.0)
         self.latency = self.param('gripper.latency', 0.0)
         self.gripper_timeout = self.param('gripper.timeout', 5.0)
+        self.trigger_mode = self.param('release.trigger', 'joint_states')
         self.poses = {n: list(self.param(f'poses.{n}', need_list)) for n in POSE_NAMES}
         self.timing = {n: self.param(f'timing.{n}', need_float) for n in TIMINGS}
         # Release velocity per joint (rad/s). Joints not in SWING_JOINTS are always 0.
@@ -135,6 +218,8 @@ class ThrowNode(Node):
                 errors.append(f'timing.{name} must be > 0 (is {t})')
         if self.latency < 0.0:
             errors.append(f'gripper.latency must be >= 0 (is {self.latency})')
+        if self.trigger_mode not in TRIGGERS:
+            errors.append(f"release.trigger must be one of {TRIGGERS} (is '{self.trigger_mode}')")
         if errors:
             raise Abort('bad config:\n  ' + '\n  '.join(errors))
 
@@ -169,7 +254,7 @@ class ThrowNode(Node):
                                  f'For max speed at release use >= '
                                  f'{1.5 * abs(r[i] - w[i]) / t_swing:.2f} rad/s.')
 
-        # Release trigger on the shoulder_lift feedback position
+        # Release trigger on the shoulder_lift position
         i = JOINTS.index(TRIGGER_JOINT)
         travel = r[i] - w[i]
         if abs(travel) < 0.05:
@@ -191,7 +276,7 @@ class ThrowNode(Node):
         self.log.info(
             f'Config OK: {self.cycles} cycle(s), swing {t_swing:.2f} s + follow {t_follow:.2f} s, '
             f'peak swing speed {self.swing_peak:.2f} rad/s (limit {self.max_vel}), '
-            f'release trigger {TRIGGER_JOINT} = {self.trigger:+.4f} rad '
+            f'release trigger ({self.trigger_mode}) {TRIGGER_JOINT} = {self.trigger:+.4f} rad '
             f'(release pose {r[i]:+.4f}, latency {self.latency} s)')
 
     # ---------------------------------------------------------------- ROS helpers
@@ -205,23 +290,71 @@ class ThrowNode(Node):
             self.exe.spin_until_future_complete(future, timeout_sec=0.1)
         return future.result()
 
+    def now(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
     def current_arm_positions(self, timeout=5.0):
-        """Latest arm joint positions from /joint_states, in JOINTS order."""
-        got = {}
-
-        def callback(msg):
-            pos = dict(zip(msg.name, msg.position))
-            if all(j in pos for j in JOINTS):   # skip messages that don't contain the arm (e.g. gripper)
-                got['q'] = [pos[j] for j in JOINTS]
-
-        sub = self.create_subscription(JointState, self.joint_states_topic, callback, 10)
+        """Fresh arm joint positions from /joint_states, in JOINTS order."""
+        self.latest_q = None                    # wait for a message that arrives after this call
         end = time.monotonic() + timeout
-        while 'q' not in got and time.monotonic() < end:
-            self.exe.spin_once(timeout_sec=0.1)
-        self.destroy_subscription(sub)
-        if 'q' not in got:
+        while self.latest_q is None and time.monotonic() < end:
+            time.sleep(0.01)                    # filled by the release thread
+        if self.latest_q is None:
             raise Abort(f'no arm joint positions on {self.joint_states_topic} within {timeout} s')
-        return got['q']
+        return self.latest_q
+
+    def on_joint_states(self, msg):
+        """~500 Hz. Keeps latest_q; during a swing records the trigger joint and runs the predictor."""
+        pos = dict(zip(msg.name, msg.position))
+        if not all(j in pos for j in JOINTS):   # skip messages without the arm (e.g. gripper)
+            return
+        self.latest_q = [pos[j] for j in JOINTS]
+        st = self.release_state
+        if st is None:
+            return
+        k = msg.name.index(TRIGGER_JOINT)
+        stamp, p = stamp_sec(msg.header.stamp), msg.position[k]
+        vel = msg.velocity[k] if len(msg.velocity) > k else None
+        st['trace'].append((stamp, p, vel))
+        if st['mode'] != 'joint_states':
+            return
+        decision = st['predictor'].update(stamp, p, vel, now=self.now())
+        if decision is None:
+            return
+        t_open, predicted = decision
+        st.update(t_predicted=t_open, predicted=predicted, sample=(stamp, p, vel))
+        delay = t_open - self.now()
+        if delay <= 0.0:
+            self.send_release(st, 'now (no prediction)' if not predicted else 'now (predicted time passed)')
+        else:
+            st['timer'] = self.rel_node.create_timer(delay, self.on_release_timer)
+
+    def on_release_timer(self):
+        st = self.release_state
+        if st is None or st.get('timer') is None:
+            return
+        st['timer'].cancel()                    # one-shot
+        self.send_release(st, 'timer')
+
+    def send_release(self, st, source):
+        """Send 'open' (exactly once) and log where the arm is."""
+        with self.release_lock:
+            if st['open_future'] is not None:
+                return
+            st['open_future'] = self.send_gripper(self.gripper_open)
+            st['t_send'] = self.now()
+        st['source'] = source
+        stamp, p, vel = st['trace'][-1] if st['trace'] else (st['t_send'], float('nan'), None)
+        p_now = p + (vel or 0.0) * (st['t_send'] - stamp)   # extrapolate the last sample to send time
+        msg = (f'RELEASE ({st["mode"]}, {source}): open sent at t={st["t_send"] - st["t0"]:.4f} s '
+               f'after swing start, ROS time {st["t_send"]:.4f}')
+        if 't_predicted' in st:
+            msg += (f'\n         predicted open time t={st["t_predicted"] - st["t0"]:.4f} s '
+                    f'(send - predicted = {(st["t_send"] - st["t_predicted"]) * 1000:+.2f} ms), '
+                    f'from sample {TRIGGER_JOINT}={st["sample"][1]:+.4f} rad at {st["sample"][2] or 0:+.3f} rad/s')
+        msg += (f'\n         {TRIGGER_JOINT} at send: {p_now:+.4f} rad (last sample {p:+.4f}, '
+                f'{(st["t_send"] - stamp) * 1000:.1f} ms old)')
+        self.log.info(msg)
 
     def run_arm(self, points, what, feedback_callback=None):
         """Send one trajectory and wait for it. Raises Abort on rejection or any error."""
@@ -305,7 +438,7 @@ class ThrowNode(Node):
 
     # ---------------------------------------------------------------- the throw
     def swing(self):
-        """windup -> release (with velocity) -> follow, one trajectory. Open on feedback."""
+        """windup -> release (with velocity) -> follow, one trajectory. Open mid-swing."""
         w, r, f = self.poses['windup'], self.poses['release'], self.poses['follow']
         t_hold = self.timing['windup_hold']
         t_release = t_hold + self.timing['swing']
@@ -314,48 +447,62 @@ class ThrowNode(Node):
                   point(r, self.release_vel, t_release),     # pass release at the given speed
                   point(f, ZERO, t_end)]                     # stop at follow-through
         i = JOINTS.index(TRIGGER_JOINT)
-        v = self.release_vel[i]
-        state = {'armed': False, 'open_future': None, 'feedbacks': 0}
+        st = {'mode': self.trigger_mode, 'open_future': None, 'trace': [], 'feedbacks': 0,
+              'armed': False, 'timer': None,
+              'predictor': ReleasePredictor(r[i], self.trigger, self.direction, self.latency)}
 
-        def on_feedback(msg):
-            fb = msg.feedback
-            state['feedbacks'] += 1
-            k = fb.joint_names.index(TRIGGER_JOINT)
-            pos = fb.actual.positions[k]
-            past = self.direction * (pos - self.trigger) >= 0.0   # works for both swing directions
-            if not state['armed']:
-                # Only arm once we've seen the joint on the windup side of the trigger,
-                # so a wrong start pose can never cause an instant release.
-                state['armed'] = not past
+        def on_feedback(msg):                   # only used with release.trigger: feedback
+            st['feedbacks'] += 1
+            if st['mode'] != 'feedback':
                 return
-            if past and state['open_future'] is None:
-                state['open_future'] = self.send_gripper(self.gripper_open)
-                elapsed = time.monotonic() - state['t0']
-                now = self.get_clock().now().nanoseconds * 1e-9
-                late = abs(pos - self.trigger)
-                late_ms = f', ~{late / abs(v) * 1000:.0f} ms after crossing' if v else ''
-                self.log.info(
-                    f'RELEASE: open sent at t={elapsed:.3f} s after swing start (release pose planned at '
-                    f'{t_release:.3f} s), ROS time {now:.3f}\n'
-                    f'         {TRIGGER_JOINT}: actual {pos:+.4f} rad, '
-                    f'desired {fb.desired.positions[k]:+.4f}, '
-                    f'trigger {self.trigger:+.4f} -> {late * 1000:.1f} mrad past{late_ms}')
+            fb = msg.feedback
+            pos = fb.actual.positions[fb.joint_names.index(TRIGGER_JOINT)]
+            past = self.direction * (pos - self.trigger) >= 0.0   # works for both swing directions
+            if not st['armed']:
+                st['armed'] = not past          # only arm after seeing the windup side
+                return
+            if past:
+                self.send_release(st, f'feedback at {pos:+.4f} rad')
 
         self.log.info(f'Swing: hold {t_hold:.2f} s, to release at {t_release:.2f} s, '
-                      f'stop at {t_end:.2f} s')
-        state['t0'] = time.monotonic()
-        self.run_arm(points, 'swing', on_feedback)
-        duration = time.monotonic() - state['t0']
-        self.log.info(f'Swing done in {duration:.2f} s, {state["feedbacks"]} feedback msgs '
-                      f'(~{state["feedbacks"] / duration:.0f} Hz)')
+                      f'stop at {t_end:.2f} s, trigger: {self.trigger_mode}')
+        st['t0'] = self.now()
+        self.release_state = st                 # from now on on_joint_states records + predicts
+        try:
+            self.run_arm(points, 'swing', on_feedback)
+        finally:
+            self.release_state = None
+            if st['timer'] is not None:
+                st['timer'].cancel()
+                self.rel_node.destroy_timer(st['timer'])
+        self.report_release(st, r[i])
 
-        if state['open_future'] is None:
-            raise Abort(f'swing finished but {TRIGGER_JOINT} never passed the trigger '
-                        f'{self.trigger:+.4f} rad (armed={state["armed"]}): gripper NOT opened, '
+        if st['open_future'] is None:
+            raise Abort(f'swing finished but {TRIGGER_JOINT} never reached the open point '
+                        f'(armed={st["armed"] or st["predictor"].armed}): gripper NOT opened, '
                         f'ball may still be in the gripper')
-        status, res = self.gripper_result(state['open_future'], 'release')
+        status, res = self.gripper_result(st['open_future'], 'release')
         if status != GoalStatus.STATUS_SUCCEEDED or not res.reached_goal:
             raise Abort(f'release: gripper did not open fully (status {STATUS.get(status, status)})')
+
+    def report_release(self, st, release):
+        """Same measurement for both triggers: when did the arm REALLY pass the release pose
+        (interpolated from /joint_states), and how far off was the 'open' command?"""
+        trace = st['trace']
+        duration = self.now() - st['t0']
+        rate = (len(trace) - 1) / (trace[-1][0] - trace[0][0]) if len(trace) > 1 else 0.0
+        self.log.info(f'Swing done in {duration:.2f} s: /joint_states {rate:.0f} Hz, '
+                      f'feedback {st["feedbacks"] / duration:.0f} Hz')
+        t_cross = crossing_time([(t, p) for t, p, _ in trace], release, self.direction)
+        if t_cross is None or 't_send' not in st:
+            return
+        k = min(range(len(trace)), key=lambda j: abs(trace[j][0] - t_cross))
+        speed = abs(trace[k][2]) if trace[k][2] is not None else 0.0
+        error = st['t_send'] - (t_cross - self.latency)   # > 0: opened too late
+        self.log.info(f'RELEASE ERROR ({st["mode"]}): {error * 1000:+.2f} ms = '
+                      f'{error * speed * 1000:+.1f} mrad at {speed:.2f} rad/s '
+                      f'(arm passed release pose at t={t_cross - st["t0"]:.4f} s)')
+        self.last_release_error = error
 
     def cycle(self, n):
         self.log.info(f'--- cycle {n}/{self.cycles} ---')
@@ -394,6 +541,9 @@ def main():
     finally:
         if node is not None:
             node.stop_arm()   # no-op unless an arm goal is still running
+            node.rel_exe.shutdown(timeout_sec=1.0)   # stops spin() in the release thread ...
+            node.rel_thread.join(timeout=2.0)        # ... wait for it before ROS shuts down
+            node.rel_node.destroy_node()
             node.destroy_node()
         rclpy.try_shutdown()
     return code
