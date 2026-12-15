@@ -1,0 +1,11 @@
+# Third-party packages we build from source (not part of this repo).
+# In ~/ros2_ws/src:  vcs import < throw_robot/team.repos
+repositories:
+  robotiq_hande_driver:
+    type: git
+    url: https://github.com/AGH-CEAI/robotiq_hande_driver.git
+    version: jazzy
+  robotiq_hande_description:
+    type: git
+    url: https://github.com/AGH-CEAI/robotiq_hande_description.git
+    version: v0.2.0-jazzy

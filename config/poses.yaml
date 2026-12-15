@@ -1,0 +1,7 @@
+move_arm:                 # must match the node name
+  ros__parameters:
+    sequence: ["home", "lift", "home"]   # order to visit
+    durations: [3.0, 3.0, 3.0]           # seconds per step, write 3.0 not 3
+    poses:
+      home: [0.0, -1.57, 1.57, -1.57, -1.57, 0.0]
+      lift: [0.8, -1.20, 1.20, -1.57, -1.57, 0.0]

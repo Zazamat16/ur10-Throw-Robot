@@ -1,0 +1,47 @@
+# throw_node parameters for the REAL UR10e (lab NUC), first tests: slow and safe.
+#   ros2 run throw_robot throw_node --ros-args --params-file \
+#     $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab.yaml
+# Before running: pendant speed slider LOW, e-stop in hand, nobody in the robot's reach.
+# Ctrl+C cancels the running arm goal (arm stops and holds), but the e-stop is the real safety.
+# Units: rad, rad/s, s, m. Always write floats with a dot (3.0, not 3), or ROS rejects the type.
+throw_node:
+  ros__parameters:
+    cycles: 1                  # one throw per run until everything is verified
+
+    arm:
+      action: /scaled_joint_trajectory_controller/follow_joint_trajectory
+      joint_states_topic: /joint_states
+      max_joint_velocity: 1.0  # rad/s; node refuses anything faster (UR10e shoulder max: 2.09)
+
+    gripper:
+      action: /gripper_action_controller/gripper_cmd   # TODO verify on the NUC with `ros2 action list`
+      joint: robotiq_hande_left_finger_joint
+      open_position: 0.025
+      closed_position: 0.0
+      latency: 0.0             # s; keep 0.0 until measured
+      timeout: 5.0             # s, abort if a gripper command gets no result (e.g. controller inactive)
+
+    # !!! PLACEHOLDERS copied from sim. Check every pose against the real cell (table, walls,
+    # cables) on the pendant BEFORE the first run, and replace with measured joint values.
+    # [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3]
+    poses:
+      pick:    [0.0, -1.57, 1.57, -1.57, -1.57, 0.0]
+      windup:  [0.0, -2.20, 2.00, -1.57, -1.57, 0.0]
+      release: [0.0, -1.20, 1.00, -1.57, -1.57, 0.0]
+      follow:  [0.0, -0.90, 0.70, -1.57, -1.57, 0.0]
+
+    swing:
+      # 1.0 rad windup->release in 2.0 s: |v| between 0.75 and 1.5 keeps the peak speed at release.
+      # Release->follow 0.3 rad in 1.0 s: |v| must stay <= 0.9 or the arm overshoots follow.
+      release_velocity:
+        shoulder_lift_joint: 0.8
+        elbow_joint: -0.8
+        wrist_1_joint: 0.0
+
+    timing:                    # seconds
+      to_pick: 4.0             # also the very first move, from wherever the arm is
+      pick_wait: 3.0           # time to place the ball (robot stands still, gripper open)
+      to_windup: 3.0
+      windup_hold: 1.0         # visible pause at windup before the swing starts
+      swing: 2.0
+      follow: 1.0

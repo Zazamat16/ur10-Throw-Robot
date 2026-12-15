@@ -1,0 +1,7 @@
+# colcon output (only exists if someone builds inside the repo by mistake)
+build/
+install/
+log/
+# Python bytecode
+__pycache__/
+*.pyc

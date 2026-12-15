@@ -1,0 +1,47 @@
+# throw_node parameters for SIMULATION (UR10e mock + fake Hand-E from sim.launch.py)
+#   ros2 run throw_robot throw_node --ros-args --params-file \
+#     $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_sim.yaml
+# Units: rad, rad/s, s, m. Always write floats with a dot (3.0, not 3), or ROS rejects the type.
+throw_node:                    # must match the node name
+  ros__parameters:
+    cycles: 3
+
+    arm:
+      action: /scaled_joint_trajectory_controller/follow_joint_trajectory
+      joint_states_topic: /joint_states
+      # Node refuses any planned move faster than this. Real UR10e limits: base/shoulder 2.09,
+      # elbow/wrists 3.14 rad/s -> this sim swing (2.5 rad/s shoulder) is too fast for the real arm!
+      max_joint_velocity: 3.0
+
+    gripper:
+      action: /gripper/gripper_action_controller/gripper_cmd   # /gripper/ namespace from sim.launch.py
+      joint: robotiq_hande_left_finger_joint
+      open_position: 0.025     # m per finger
+      closed_position: 0.0
+      latency: 0.0             # s; trigger = release - v_shoulder_lift * latency (measure on hardware)
+      timeout: 5.0             # s, abort if a gripper command gets no result (e.g. controller inactive)
+
+    # [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3]
+    # During the swing (windup/release/follow) only shoulder_lift, elbow and wrist_1 may differ.
+    poses:
+      pick:    [0.0, -1.57, 1.57, -1.57, -1.57, 0.0]
+      windup:  [0.0, -2.20, 2.00, -1.57, -1.57, 0.0]
+      release: [0.0, -1.20, 1.00, -1.57, -1.57, 0.0]
+      follow:  [0.0, -0.90, 0.70, -1.57, -1.57, 0.0]
+
+    swing:
+      # Joint velocity when passing the release pose. Sign = direction of motion.
+      # Rule of thumb (distance D windup->release, time T): 1.5*D/T <= |v| <= 3*D/T
+      # (lower: speed peaks before release; higher: arm first swings backwards). Checked at startup.
+      release_velocity:
+        shoulder_lift_joint: 2.5
+        elbow_joint: -2.5
+        wrist_1_joint: 0.0     # optional
+
+    timing:                    # seconds
+      to_pick: 3.0             # move to pick (first move and return after each throw)
+      pick_wait: 0.5           # gripper open at pick, before closing
+      to_windup: 3.0
+      windup_hold: 0.2         # first point of the swing trajectory: stay at windup
+      swing: 0.6               # windup -> release
+      follow: 0.3              # release -> follow (stop)
