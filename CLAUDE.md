@@ -22,6 +22,8 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
     config/throw_lab.yaml      <- throw_node params for the real UR10e (slow: >=3 s moves, 2 s swing, 0.8 rad/s)
     config/sim.rviz            <- RViz config: arm model (/robot_description) + gripper model (/gripper/robot_description)
     launch/sim.launch.py       <- starts UR10e mock + Hand-E fake hardware + our RViz together
+                                  (arg gripper_frequency_hz, default 10)
+    tools/measure_gripper_latency.py <- open/close N times, prints command -> motion delay (sim + real)
   robotiq_hande_driver/        <- third-party, don't edit
   robotiq_hande_description/   <- third-party, don't edit
   test_pkg/                    <- old learning package
@@ -67,7 +69,8 @@ We reuse existing drivers; only the task logic is ours. `throw_node` is an actio
 `~/.bashrc` sources `/opt/ros/jazzy` and `~/ros2_ws/install/setup.bash` automatically, so new terminals are ready.
 ```bash
 # Terminal 1 (keep running) — RViz opens with arm + gripper on tool0
-ros2 launch throw_robot sim.launch.py
+ros2 launch throw_robot sim.launch.py            # gripper loop 10 Hz like the real default
+ros2 launch throw_robot sim.launch.py gripper_frequency_hz:=100   # or faster gripper loop
 
 # Terminal 2
 ros2 action list            # both actions above must be listed
@@ -79,6 +82,8 @@ Real robot (NUC): same command with `throw_lab.yaml` (first check its poses + gr
 Only rebuild after changing launch/config files, setup.py, package.xml or adding files:
 `cd ~/ros2_ws && colcon build --symlink-install --packages-select throw_robot` (then `source install/setup.bash` in already-open terminals, or open new ones).
 Useful: `ros2 control list_controllers` (arm), `ros2 control list_controllers -c /gripper/controller_manager` (gripper).
+Gripper delay: `python3 ~/ros2_ws/src/throw_robot/tools/measure_gripper_latency.py -n 20` (sim running; arm doesn't move).
+On the NUC add `--action <gripper action> --joint-states <topic>` (default `/gripper/...` names are the sim ones).
 
 ## Git / GitHub
 - Repo: `github.com/Zazamat16/ur10-Throw-Robot` (public), root = `~/ros2_ws/src/throw_robot`, branch `main`.
@@ -132,7 +137,18 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - RViz only draws one URDF per RobotModel display; the gripper has its own description topic, so `config/sim.rviz` has a second RobotModel. TF is shared: the gripper URDF's root link is `tool0`.
 - `ros2 control` needs `ros-jazzy-ros2controlcli`; gripper controller needs `ros-jazzy-parallel-gripper-controller` (the Hand-E driver does not declare it; our package.xml now lists both, so rosdep finds them).
 - Running the UR launch and the gripper preview launch separately clashes (both use `/controller_manager` and `/robot_description`, hard-coded absolute in the gripper launch). That's why `sim.launch.py` puts the gripper under `/gripper/`.
-- Gripper runs at 10 Hz (100 ms steps): `update_rate: 10` in the driver's `hande_controller.yaml` + `frequency_hz` default 10 in the URDF. In sim this only makes the fingers lag in RViz (arm `/joint_states` is 500 Hz); on real hardware it's too coarse for a precise mid-swing release.
+- Gripper runs at 10 Hz by default: `update_rate: 10` in the driver's `hande_controller.yaml` + `frequency_hz` 10 in
+  the URDF. `sim.launch.py gripper_frequency_hz:=N` sets both (update_rate via a parameter dict AFTER the yaml).
+  `frequency_hz` is only used by the REAL driver (Modbus polling thread sleeps 1000/N ms); the fake hardware
+  (`mock_components/GenericSystem`) ignores it -> in sim only update_rate matters.
+- Gripper delay "open" sent -> /gripper/joint_states position changes (mock, 20 pairs each, 2026-12-15):
+  10 Hz: mean 149 ms (102-198, std 30) | 50 Hz: 30 ms (21-40, std 6) | 100 Hz: 16 ms (11-21, std 3).
+  = uniformly 1..2 control cycles (controller takes the goal in its next update, the mock shows the new position
+  one read later): mean 1.5 cycles, std cycle/sqrt(12). At 10 Hz this dwarfs the 1-3 ms arm-side trigger error.
+  Spread can't be compensated with gripper.latency (only the mean) -> higher rate is the real fix.
+- Measuring delays: don't send right after spin_once() returns -> it returns just after a message arrived, so the
+  command is always sent at the same phase of the other node's cycle (we got std 0.1 ms = fake precision).
+  The tool sleeps a random 0-100 ms without spinning right before sending.
 - `--symlink-install`: Python edits need no rebuild; new files / setup.py / package.xml changes do.
 - package.xml deps use ROS package names (`parallel_gripper_controller`), not apt names.
 - New executable = new `.py` file in `throw_robot/throw_robot/` + entry in `setup.py` `console_scripts` + rebuild.
@@ -163,7 +179,9 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - [x] Feedback-based release instead of sleep
 - [ ] First real test with throw_lab.yaml: replace placeholder poses with measured ones, verify gripper action name
 - [x] Release precision on the arm side: /joint_states trigger with prediction (~1-3 ms instead of ~50 ms)
-- [ ] Gripper side: 10 Hz controller (up to 100 ms) dominates now -> ask lab supervisor about update_rate; then
-      measure gripper.latency on hardware (e.g. video, or open command vs finger position in /gripper/joint_states)
+- [x] Gripper rate configurable in sim (`gripper_frequency_hz`) + `tools/measure_gripper_latency.py`
+- [ ] Real gripper: ask lab supervisor which update_rate/frequency_hz the Hand-E Modbus link (115200 baud via
+      tool flange /tmp/ttyUR) can sustain; run measure_gripper_latency.py on the NUC at 10 and the higher rate;
+      put the mean into throw_lab.yaml gripper.latency (+ finger mechanics: slow-motion video)
 - [x] GitHub SSH key + push `throw_robot` (pushed 2026-12-15, commit 46e97f5)
 - [ ] Open questions for lab supervisor (IMI): NUC driver setup, gripper wiring (/tmp/ttyUR vs USB), gripper action name on NUC, gripper opening speed + controller rate

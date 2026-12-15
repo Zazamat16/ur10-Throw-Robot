@@ -14,6 +14,7 @@ The drivers are existing packages (UR driver, Hand-E driver). This package only 
 | `launch/sim.launch.py` | UR10e mock hardware + fake Hand-E (under `/gripper`) + RViz |
 | `team.repos` | Third-party source packages, imported with `vcs import` |
 | `test/test_throw_logic.py` | Offline tests: grasp check, swing spline maths, release predictor |
+| `tools/measure_gripper_latency.py` | Measures the gripper delay from command to finger motion (simulation and real gripper) |
 
 ## Build
 
@@ -40,6 +41,8 @@ Don't build with a conda environment active (`conda deactivate` first).
 ```bash
 # Terminal 1: keep it running. RViz shows the arm and the gripper.
 ros2 launch throw_robot sim.launch.py
+# optional: a faster gripper loop (default 10 Hz, same as the real driver)
+#   ros2 launch throw_robot sim.launch.py gripper_frequency_hz:=100
 
 # Terminal 2
 ros2 run throw_robot throw_node --ros-args --params-file \
@@ -85,4 +88,23 @@ After every swing the node logs `RELEASE ERROR`: how far the "open" command was 
 | `joint_states` | +0.6 to +2.8 ms (2–7 mrad) |
 | `feedback` | about +52 ms (about 130 mrad) |
 
-**Known limitation:** the gripper controller runs at only 10 Hz, which adds up to 100 ms before the fingers actually move. This is now the biggest timing error. `gripper.latency` can compensate for the average delay once it has been measured on the real gripper.
+### Gripper delay
+`gripper_frequency_hz` sets both the gripper's controller_manager `update_rate` and the driver's `frequency_hz`. The simulated gripper ignores `frequency_hz`, so in the simulation only `update_rate` matters.
+
+`tools/measure_gripper_latency.py` closes and opens the gripper N times. For each command it reports the time from sending the command until the gripper position starts to change in the gripper's joint_states, then prints the mean and spread. Measured in the simulation (20 open/close pairs per rate):
+
+| Gripper rate | Mean | Range | Std |
+|---|---|---|---|
+| 10 Hz (default) | 149 ms | 102–198 ms | 30 ms |
+| 50 Hz | 30 ms | 21–40 ms | 6 ms |
+| 100 Hz | 16 ms | 11–21 ms | 3 ms |
+
+The delay is always between one and two control cycles. `gripper.latency` can compensate for the mean, but not for the spread. At 10 Hz the spread alone is much larger than the arm-side release error, so a higher gripper rate on the real robot is the real fix (to be agreed with the lab supervisor).
+
+On the real gripper (arm stays still; keep fingers out of the gripper):
+```bash
+ros2 action list; ros2 topic list            # find the gripper action and joint_states topic
+python3 ~/ros2_ws/src/throw_robot/tools/measure_gripper_latency.py -n 20 \
+  --action /gripper_action_controller/gripper_cmd --joint-states /joint_states
+```
+This measures the delay until the motion shows up in ROS. The mechanical delay of the fingers comes on top; it needs e.g. a slow-motion video.

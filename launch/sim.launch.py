@@ -1,7 +1,7 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, GroupAction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, FindExecutable, PathJoinSubstitution
+from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node, PushRosNamespace
 from launch_ros.descriptions import ParameterValue
 from launch_ros.parameter_descriptions import ParameterFile
@@ -11,6 +11,14 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     # Needed by $(var tf_prefix) in the gripper's controller YAML
     tf_prefix_arg = DeclareLaunchArgument('tf_prefix', default_value='')
+
+    # Gripper loop rate. Goes to BOTH places that set it in the driver:
+    #  - controller_manager update_rate (controllers + /gripper/joint_states run at this rate; sim + real)
+    #  - xacro frequency_hz (Modbus polling thread of the REAL driver; the fake hardware ignores it)
+    gripper_hz_arg = DeclareLaunchArgument(
+        'gripper_frequency_hz', default_value='10',
+        description='Hand-E controller_manager update_rate and driver frequency_hz (Hz)')
+    gripper_hz = LaunchConfiguration('gripper_frequency_hz')
 
     # UR10e mock: unchanged, global namespace
     ur = IncludeLaunchDescription(
@@ -30,6 +38,7 @@ def generate_launch_description():
         PathJoinSubstitution([FindPackageShare('robotiq_hande_description'),
                               'urdf', 'robotiq_hande_gripper.urdf.xacro']),
         ' use_fake_hardware:=true',
+        ' frequency_hz:=', gripper_hz,
     ])
     gripper_controllers = ParameterFile(
         PathJoinSubstitution([FindPackageShare('robotiq_hande_driver'),
@@ -41,7 +50,8 @@ def generate_launch_description():
         PushRosNamespace('gripper'),
         Node(
             package='controller_manager', executable='ros2_control_node',
-            parameters=[gripper_controllers],
+            # second entry overrides update_rate: 10 from the driver's hande_controller.yaml
+            parameters=[gripper_controllers, {'update_rate': ParameterValue(gripper_hz, value_type=int)}],
             remappings=[('~/robot_description', 'robot_description')],  # -> /gripper/robot_description
             output='both',
         ),
@@ -65,4 +75,4 @@ def generate_launch_description():
         output='log',
     )
 
-    return LaunchDescription([tf_prefix_arg, ur, gripper, rviz])
+    return LaunchDescription([tf_prefix_arg, gripper_hz_arg, ur, gripper, rviz])
