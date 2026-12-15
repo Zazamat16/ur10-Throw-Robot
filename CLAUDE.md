@@ -150,5 +150,5 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - [ ] First real test with throw_lab.yaml: replace placeholder poses with measured ones, verify gripper action name
 - [ ] Release precision: 20 Hz feedback (+10 Hz gripper) -> raise `action_monitor_rate` (own controllers file via
       `controllers_file:=`) and/or predict the crossing time from feedback velocity; then measure gripper latency
-- [ ] GitHub SSH key + push `throw_robot`
+- [x] GitHub SSH key + push `throw_robot` (pushed 2026-12-15, commit 46e97f5)
 - [ ] Open questions for lab supervisor (IMI): NUC driver setup, gripper wiring (/tmp/ttyUR vs USB), gripper action name on NUC, gripper opening speed + controller rate
