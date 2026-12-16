@@ -14,7 +14,7 @@ The drivers are existing packages (UR driver, Hand-E driver). This package only 
 | `config/throw_lab.yaml` | `throw_node` parameters for the real robot: slow and safe |
 | `launch/sim.launch.py` | UR10e mock hardware + fake Hand-E (under `/gripper`) + RViz |
 | `launch/gripper.launch.py` | Real Hand-E only (under `/gripper`): start it next to the plain UR driver |
-| `launch/lab.launch.py` | Real UR10e driver (headless) + real Hand-E via the tool flange (under `/gripper`) + RViz |
+| `launch/lab.launch.py` | Real UR10e driver + real Hand-E via the tool flange (under `/gripper`) + RViz, in one launch |
 | `config/sim_start_lab.yaml`, `urdf/ur_sim_lab_start.urdf.xacro` | Start the simulated arm where the lab robot stands (`start_at_lab_pose:=true`) |
 | `team.repos` | Third-party source packages, imported with `vcs import` |
 | `test/test_throw_logic.py` | Offline tests: grasp check, swing spline maths, release predictor |
@@ -76,26 +76,26 @@ In simulation `NO BALL?` is always logged, because the fake gripper has no ball.
 
 Go through the [pendant checklist](#pendant-checklist) first. If your lab uses a ROS domain, set it in **every** terminal (e.g. `export ROS_DOMAIN_ID=30`).
 
-**Option A (used for the first real test):** start the plain UR driver (External Control program on the pendant, then Play), and the gripper next to it:
+**Option A (one launch, recommended):** load `ExternalControl.urp` on the pendant, then:
+```bash
+ros2 launch throw_robot lab.launch.py      # terminal 1: arm + gripper + RViz, then press Play on the pendant
+```
+By default this starts exactly the same programs as Option B, in one terminal. The arm description is identical to the plain UR launch (checked). Arm and gripper logs are mixed, so look for `Hand-E successfully activated`. If the gripper fails to activate, restart the whole launch.
+
+**Option B (two launches, used for the first real test):** start the plain UR driver (External Control program on the pendant, then Play), and the gripper next to it:
 ```bash
 ros2 launch ur_robot_driver ur_control.launch.py ur_type:=ur10e robot_ip:=<ip>   # terminal 1, then press Play
 ros2 launch throw_robot gripper.launch.py                                        # terminal 2: wait for "Hand-E successfully activated"
 ```
 Don't start the Hand-E driver's own launch file next to the UR driver. It uses the absolute names `/controller_manager` and `/robot_description`, the same names the UR driver uses. A namespace can't change absolute names, so the gripper action disappears. `gripper.launch.py` starts the same driver programs under `/gripper` instead.
 
-**Option B:** start both drivers with one launch file:
-
-```bash
-# Terminal 1 (keep it running): UR driver + Hand-E driver + RViz
-ros2 launch throw_robot lab.launch.py kinematics_params_file:=<calibration.yaml>   # optional: robot_ip:=<ip>
-```
-
-What the launch file does:
-- **`kinematics_params_file` is required.** It is this robot's factory calibration. Extract it once, with the robot connected, and keep the file:
+Options of `lab.launch.py` (all optional):
+- **`kinematics_params_file:=<file>`** sets this robot's factory calibration. Without it, UR's generic calibration is used, the same as the plain UR launch. Extract the real one once, with the robot connected, and keep the file:
   ```bash
   ros2 launch ur_calibration calibration_correction.launch.py robot_ip:=<ip> target_filename:=$HOME/ur10e_calibration.yaml
   ```
-- **The UR driver runs in headless mode.** The driver sends the robot program itself, so you don't load External Control on the pendant. The robot must be in **Remote Control** mode, and the arm controller becomes active as soon as the driver connects.
+- **`headless_mode:=true`** makes the driver send the robot program itself, so there's no External Control program on the pendant. The robot must then be in **Remote Control** mode, and the arm controller becomes active as soon as the driver connects. The default is `false` (External Control + Play, as tested).
+- **`robot_ip:=<ip>`** sets the robot address.
 - **The gripper is reached through the tool flange.** The Hand-E driver's hardware plugin starts `socat` itself, which links `/tmp/ttyUR` to `<robot_ip>:54321`. `use_tool_communication` stays `false`, so the UR driver doesn't start a second socat on the same path.
 - **⚠️ The gripper fingers may move when the driver starts.** On startup the Hand-E driver sends the Robotiq activation sequence (reset + activate). Keep the fingers empty and your hands away.
 - **`gripper_frequency_hz`** (default 10) sets the Modbus polling rate and the gripper controller rate.
@@ -135,8 +135,8 @@ Re-run it after every change to the YAML. Editing an existing YAML needs no rebu
 - **Ctrl+C stops the arm.** It cancels the running arm goal, and the arm stops and holds its position.
 
 ## Pendant checklist
-Check these on the teach pendant before you start `lab.launch.py`:
-- [ ] The robot is in **Remote Control** mode. Headless mode needs it.
+Check these on the teach pendant before you start the drivers:
+- [ ] Only with `headless_mode:=true`: the robot is in **Remote Control** mode. Otherwise load `ExternalControl.urp` and press Play after the driver has started.
 - [ ] **Installation → General → Tool I/O:** *Controlled by* is set to **User**.
 - [ ] **Tool I/O communication interface:** baud rate **115200**, parity **None**, stop bits **One**, RX idle chars **1.5**, TX idle chars **3.5**.
 - [ ] The **RS485 URCap** is installed. It forwards the tool RS485 to TCP port 54321.

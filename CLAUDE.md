@@ -26,8 +26,10 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
     config/sim.rviz            <- RViz config: arm model (/robot_description) + gripper model (/gripper/robot_description)
     launch/sim.launch.py       <- starts UR10e mock + Hand-E fake hardware + our RViz together
                                   (args gripper_frequency_hz (default 10), start_at_lab_pose (default false))
-    launch/lab.launch.py       <- REAL UR10e (ur_control, headless, RViz) + REAL Hand-E via tool flange under /gripper
-                                  (args kinematics_params_file REQUIRED, robot_ip, gripper_frequency_hz)
+    launch/lab.launch.py       <- REAL UR10e (ur_control + RViz) + REAL Hand-E (includes gripper.launch.py) in ONE
+                                  launch; default = the tested 2-launch start (External Control + Play, generic
+                                  calibration); optional args kinematics_params_file, headless_mode, robot_ip,
+                                  gripper_frequency_hz
     launch/gripper.launch.py   <- REAL Hand-E ONLY under /gripper (args robot_ip, gripper_frequency_hz); run NEXT TO
                                   the plain UR driver; lab.launch.py includes it
     config/sim_start_lab.yaml  <- mock start pose for start_at_lab_pose:=true (= real robot pose 2026-12-16)
@@ -166,8 +168,9 @@ cd ~/ros2_ws && colcon build --symlink-install && source install/setup.bash
 # run (real robot) -- pendant checklist first (below)
 # once per robot: factory calibration (keep the file, NOT in the repo)
 ros2 launch ur_calibration calibration_correction.launch.py robot_ip:=<ROBOT_IP> target_filename:=$HOME/ur10e_calibration.yaml
-# Terminal 1: UR driver (headless) + Hand-E (socat over the tool flange) + RViz. Gripper fingers may move on start!
-ros2 launch throw_robot lab.launch.py kinematics_params_file:=$HOME/ur10e_calibration.yaml
+# Terminal 1: UR driver + Hand-E (socat over the tool flange) + RViz, then Play (ExternalControl.urp) on the pendant.
+# Gripper fingers may move on start!
+ros2 launch throw_robot lab.launch.py kinematics_params_file:=$HOME/ur10e_calibration.yaml   # file optional
 ros2 action list   # arm action + /gripper/gripper_action_controller/gripper_cmd
 ros2 control list_controllers -c /gripper/controller_manager   # gripper_action_controller active?
 ros2 run throw_robot check_throw --ros-args --params-file \
@@ -177,8 +180,8 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 # allow_real_robot:=true ONLY once the lab supervisor allows motion; without it both refuse the real arm
 ```
 
-## Pendant checklist (from the IMI wiki; check before lab.launch.py)
-- [ ] Robot in **Remote Control** mode (needed by headless_mode).
+## Pendant checklist (from the IMI wiki; check before the drivers)
+- [ ] Only for headless_mode:=true: robot in **Remote Control** mode. Default: ExternalControl.urp + Play.
 - [ ] Installation -> General -> **Tool I/O**: Controlled by **User**; Communication Interface: baud **115200**,
       parity **None**, stop bits **One**, RX idle chars **1.5**, TX idle chars **3.5**.
 - [ ] **RS485 URCap installed** (tool RS485 <-> TCP port 54321, what socat connects to).
@@ -200,7 +203,9 @@ python3 ~/ros2_ws/src/throw_robot/tools/measure_gripper_latency.py -n 5         
 ros2 run throw_robot throw_node  --ros-args --params-file ~/ros2_ws/src/throw_robot/config/throw_lab.yaml -p arm.allow_real_robot:=true
 # stop: Ctrl+C throw_node -> Ctrl+C gripper -> Stop on pendant -> Ctrl+C UR driver
 ```
-(lab.launch.py = alternative: headless + calibration file + gripper in one launch; not used yet.)
+ONE-terminal alternative (supervisor's suggestion, 2026-12-16): `ros2 launch throw_robot lab.launch.py` (then Play)
+= the same T1 + T2 programs. Tested here (domain 79, fake IP): its /robot_description is IDENTICAL to the plain
+ur_control launch (headless_mode False, default_kinematics); gripper part starts socat. Not yet used on the robot.
 
 ### First supervised real test (2026-12-16, lab supervisor present, slider ~33 %, no ball) -> everything worked
 - check_throw: TARGET REAL ROBOT, READY (after the discovery-wait fix below).
@@ -309,7 +314,8 @@ Before the first motion (when allowed):
   on_activate sends reset + activate (Robotiq activation) -> fingers may move on driver start.
   Tested 2026-12-16 with robot_ip:=192.0.2.1 (TEST-NET, unreachable), domain 79: socat started by the gripper
   ros2_control_node, activation failed, then that ros2_control_node DIED (exit -6) -> no gripper = dead gripper CM,
-  restart the launch. Missing kinematics_params_file -> launch refuses; the file path reaches ur_rsp's xacro.
+  restart the launch. kinematics_params_file (optional since 2026-12-16, default ur_description's
+  default_kinematics.yaml like plain ur_control) reaches ur_rsp's xacro.
 - ur_control arg is `headless_mode` (not `headless`); `kinematics_params_file` is declared in the included
   ur_rsp.launch.py but can be passed to ur_control (launch configurations reach nested includes).
 - Lab terminals use ROS_DOMAIN_ID=30 (set by hand, not in ~/.bashrc). A terminal without it sees no robot
@@ -343,7 +349,8 @@ Before the first motion (when allowed):
 - [x] Feedback-based release instead of sleep
 - [x] Connected laptop to the UR10e + UR driver running (2026-12-16, no motion; see "Real robot status")
 - [x] check_throw: validate configs without motion (2026-12-16)
-- [x] launch/lab.launch.py: real UR (headless) + real Hand-E via tool flange/socat (2026-12-16, tested with fake IP)
+- [x] launch/lab.launch.py: real UR + real Hand-E in one launch (2026-12-16, tested with fake IP; default External
+      Control like the tested 2-launch start; try it on the robot next time)
 - [ ] Extract the robot calibration (ur_calibration) -> kinematics_params_file
 - [x] First real test with throw_lab.yaml (2026-12-16, supervised, ~33 % speed, no ball): full cycle OK,
       real gripper activated + measured (open ~250 ms at 10 Hz)

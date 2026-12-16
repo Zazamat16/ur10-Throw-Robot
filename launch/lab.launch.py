@@ -1,8 +1,15 @@
 """Real UR10e + real Hand-E (via the UR tool flange) in one launch. Built like sim.launch.py.
 
-    ros2 launch throw_robot lab.launch.py kinematics_params_file:=<calibration.yaml> [robot_ip:=...]
+    ros2 launch throw_robot lab.launch.py        # then press Play (ExternalControl.urp) on the pendant
+
+By default this is exactly the tested 2-terminal start in one terminal:
+    ros2 launch ur_robot_driver ur_control.launch.py ur_type:=ur10e robot_ip:=<ip>
+    ros2 launch throw_robot gripper.launch.py
+Optional: kinematics_params_file:=<calibration.yaml> (default: UR's default calibration, like the plain launch),
+          headless_mode:=true, robot_ip:=..., gripper_frequency_hz:=...
 
 UR part: ur_robot_driver ur_control.launch.py, global namespace (/controller_manager, /robot_description).
+  headless_mode false (default): load ExternalControl.urp on the pendant and press Play.
   headless_mode:=true -> the driver sends the URScript itself: no External Control program on the pendant,
   but the robot must be in REMOTE CONTROL mode. The arm controller can then be active as soon as it connects.
   use_tool_communication stays false: the gripper's own socat (below) creates /tmp/ttyUR, not the UR driver
@@ -26,10 +33,16 @@ def generate_launch_description():
     args = [
         DeclareLaunchArgument('tf_prefix', default_value=''),   # needed by the gripper controller YAML
         DeclareLaunchArgument('robot_ip', default_value='192.168.56.101', description='UR10e IP address'),
-        # No default on purpose: every UR has its own factory calibration. Extract it once with
+        # Default = UR's generic calibration (what the plain ur_control launch uses). Better: this robot's own
+        # factory calibration, extracted once with
         #   ros2 launch ur_calibration calibration_correction.launch.py robot_ip:=<ip> target_filename:=<file>
         DeclareLaunchArgument('kinematics_params_file',
+                              default_value=PathJoinSubstitution([FindPackageShare('ur_description'), 'config',
+                                                                  'ur10e', 'default_kinematics.yaml']),
                               description='Calibration YAML of THIS robot (ur_calibration output)'),
+        DeclareLaunchArgument('headless_mode', default_value='false',
+                              description='false: ExternalControl.urp + Play on the pendant (tested); '
+                                          'true: no program, pendant in Remote Control mode'),
         DeclareLaunchArgument('gripper_frequency_hz', default_value='10',
                               description='Hand-E driver frequency_hz (Modbus polling) and controller update_rate'),
     ]
@@ -44,7 +57,7 @@ def generate_launch_description():
             'robot_ip': robot_ip,
             # declared by ur_rsp.launch.py (included by ur_control), reaches it through the launch context
             'kinematics_params_file': LaunchConfiguration('kinematics_params_file'),
-            'headless_mode': 'true',
+            'headless_mode': LaunchConfiguration('headless_mode'),
             'launch_rviz': 'true',
             'use_tool_communication': 'false',
         }.items(),
