@@ -30,6 +30,7 @@ setup(
         'console_scripts': [
             'move_arm = throw_robot.move_arm:main',
             'throw_node = throw_robot.throw_node:main',
+            'check_throw = throw_robot.check_throw:main',
         ],
     },
 )

@@ -6,7 +6,8 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
 ## Fixed versions — never use other distros
 - Ubuntu 24.04, ROS 2 **Jazzy** (not Humble/Iron/Rolling; the Hand-E README still says humble in places, ignore that)
 - Gripper driver: `robotiq_hande_driver`, `jazzy` branch; description `robotiq_hande_description` (tag v0.2.0-jazzy, pulled via vcs)
-- This laptop = development + simulation only. Real hardware runs on the lab Intel NUC (same versions; we git pull + colcon build there).
+- This laptop = development + simulation. Real hardware is meant to run on the lab Intel NUC (same versions; we git pull + colcon build there).
+  Exception so far: on 2026-12-16 the UR driver was started from this laptop (connection test only, see "Real robot status").
 
 ## Workspace
 ```
@@ -17,6 +18,8 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
     test/test_throw_logic.py   <- offline pytest: grasp check, spline maths, release predictor (no sim needed)
     throw_robot/move_arm.py    <- action client, moves arm through poses from YAML
     throw_robot/throw_node.py  <- the "brain": pick -> close -> wind-up -> swing -> open mid-swing -> loop
+                                  (ThrowConfig = params + checks, shared with check_throw; ThrowNode = motion)
+    throw_robot/check_throw.py <- validates a config WITHOUT moving (no action clients at all); run before throw_node
     config/poses.yaml          <- poses for move_arm (top key must be the node name)
     config/throw_sim.yaml      <- throw_node params for the mock (fast, gripper under /gripper/)
     config/throw_lab.yaml      <- throw_node params for the real UR10e (slow: >=3 s moves, 2 s swing, 0.8 rad/s)
@@ -74,11 +77,17 @@ ros2 launch throw_robot sim.launch.py gripper_frequency_hz:=100   # or faster gr
 
 # Terminal 2
 ros2 action list            # both actions above must be listed
+ros2 run throw_robot check_throw --ros-args --params-file \
+  $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_sim.yaml   # 1. check (moves nothing)
 ros2 run throw_robot throw_node --ros-args --params-file \
-  $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_sim.yaml
+  $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_sim.yaml   # 2. execute, only after READY
 # single params can be overridden after it, e.g.  -p cycles:=1 -p gripper.latency:=0.05
 ```
-Real robot (NUC): same command with `throw_lab.yaml` (first check its poses + gripper action name there!).
+Real robot (NUC): same commands with `throw_lab.yaml` (first check its poses + gripper action name there!).
+`check_throw` (exit 0 READY / 1 NOT READY) = same checks as throw_node (same code) + read-only live checks:
+current arm position -> pick (speed, >180 deg turns), both actions found, their controllers active (Play pressed).
+Prints all poses and every move in degrees. Uses node name `throw_node` (same YAML section) -> don't run it while
+throw_node is running. After editing the YAML: rebuild, then check_throw again.
 Only rebuild after changing launch/config files, setup.py, package.xml or adding files:
 `cd ~/ros2_ws && colcon build --symlink-install --packages-select throw_robot` (then `source install/setup.bash` in already-open terminals, or open new ones).
 Useful: `ros2 control list_controllers` (arm), `ros2 control list_controllers -c /gripper/controller_manager` (gripper).
@@ -92,7 +101,8 @@ On the NUC add `--action <gripper action> --joint-states <topic>` (default `/gri
 - `~/ros2_ws/CLAUDE.md` = full private version (NOT in the repo). The repo copy is REDACTED (public repo):
   no supervisor name/email (-> "lab supervisor (IMI)"), no private email, no laptop/personal history.
   After editing, refresh the copy and check before committing (from ~/ros2_ws/src/throw_robot):
-  `sed -e 's/M[o]ritz/lab supervisor (IMI)/g' -e 's/ (The old .l[e]robot. env[^)]*)//' ~/ros2_ws/CLAUDE.md > CLAUDE.md`
+  `sed -e 's/M[o]ritz/lab supervisor (IMI)/g' -e 's/ (The old .l[e]robot. env[^)]*)//' -e '/p[r]ivate-start/,/p[r]ivate-end/d' ~/ros2_ws/CLAUDE.md > CLAUDE.md`
+  (the last part deletes the private block: robot IP, laptop name/interface).
   `git grep -niE 'b[a]rten|m[o]ritz|kit[.]edu|[@]' -- . ':!test/test_*.py'` -> allowed hits only:
   git@github.com URLs, the noreply address (package.xml, setup.py) and this check line itself.
 - Git identity (global): Azamat Katymgali <GitHub noreply address>, never the private email.
@@ -131,6 +141,49 @@ ros2 run throw_robot throw_node --ros-args --params-file \
   $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab.yaml
 ```
 
+## Real robot status (2026-12-16)
+**NOT ALLOWED to run anything that moves the robot yet** (no throw_node, no move_arm, no Play on the pendant for
+our programs) until the lab supervisor allows it. Only connecting + read-only checks.
+
+What was done (my exact steps):
+1. Network: Ubuntu Settings -> Network -> Wired, IPv4 manual: laptop IP in the robot's subnet (see private notes).
+2. Pendant: loaded the External Control program (`ExternalControl.urp`), not started (program state STOPPED).
+3. Terminal (only this, nothing else):
+   ```bash
+   cd ~/ros2_ws
+   source install/setup.bash
+   ros2 launch ur_robot_driver ur_control.launch.py ur_type:=ur10e robot_ip:=<ROBOT_IP>   # opens RViz too
+   ```
+
+Read-only checks Claude ran (nothing moved, nothing changed):
+- Robot mode RUNNING, safety NORMAL, loaded `/programs/ExternalControl.urp`, program STOPPED, speed scaling 0.0.
+- `scaled_joint_trajectory_controller` INACTIVE (program not playing) -> any arm goal would be rejected now.
+- Robot pose at that time: [4.4364, -1.8275, 1.8392, -1.5674, 4.7338, 3.0829] (YAML order) -> shoulder_pan, wrist_2,
+  wrist_3 are in other "turns" than the sim placeholders (0.0 / -1.57 / 0.0): placeholder windup from there =
+  255 deg base turn + full wrist_2 turn. Speed check would refuse it; never "fix" by making timings longer.
+- No gripper driver running (no gripper action) -> throw_node would abort after 10 s.
+- A leftover `dashboard_client` process from an earlier launch attempt was running twice (kill the old PID).
+
+Before the first motion (when allowed):
+- [x] Fixed typo in throw_lab.yaml pick: `3,0892328` -> `3.0892328` (comma made it 7 values; 2026-12-16).
+- Measure windup/release/follow on the pendant; keep shoulder_pan/wrist_2/wrist_3 equal to pick.
+  Rules (check_throw enforces them): shoulder_lift one direction windup -> release -> follow; with 0.8 rad/s,
+  2 s swing, 1 s follow: >= 0.53 rad windup->release and >= 0.27 rad release->follow (also elbow if it moves);
+  release_velocity sign = direction of motion; elbow going back and forth -> its velocity 0.0.
+  Read poses in YAML order with (NOT `ros2 topic echo /joint_states`: that lists elbow first):
+  ```bash
+  python3 -c "
+  import rclpy; from rclpy.wait_for_message import wait_for_message; from sensor_msgs.msg import JointState
+  rclpy.init(); ok, m = wait_for_message(JointState, rclpy.create_node('pose_reader'), '/joint_states', time_to_wait=5.0)
+  d = dict(zip(m.name, m.position)); J = ['shoulder_pan_joint','shoulder_lift_joint','elbow_joint','wrist_1_joint','wrist_2_joint','wrist_3_joint']
+  print('[' + ', '.join(f'{d[j]:.4f}' for j in J) + ']')"
+  ```
+- poses.yaml (move_arm) also still has sim values -> don't use move_arm on the real robot either.
+- Rebuild, then `check_throw` with throw_lab.yaml until READY (read-only, allowed now).
+  2026-12-16 with the placeholder poses: NOT READY, "wrist_2 turns 360 deg" + base 255 deg (as expected).
+- Press Play on the pendant -> check `ros2 control list_controllers`: scaled_joint_trajectory_controller active.
+- Start the gripper driver (how: open question for lab supervisor (IMI)).
+
 ## Gotchas we already hit
 - Packages "not found" -> the terminal wasn't sourced after a build; `source ~/ros2_ws/install/setup.bash` or open a new terminal (auto-sourced via `~/.bashrc`; on a fresh machine like the NUC add that line yourself).
 - Miniforge/conda is still installed (only `base`, not auto-activated). Never build with any conda env active -> `conda deactivate` first.
@@ -160,6 +213,10 @@ ros2 run throw_robot throw_node --ros-args --params-file \
   (group busy -> removed from wait set, executor only woke at our 0.1 s spin timeout). Fix: separate node +
   own SingleThreadedExecutor spinning in a thread. Join that thread before rclpy shutdown, else
   "terminate called without an active exception" (exit 250).
+- throw_node starts its release thread in the constructor: if the constructor aborts (e.g. action server not
+  found), main() has no node to clean up -> the constructor must stop + join the thread itself (else exit 250).
+- Speed-check failure with a joint turning > 180 deg: the pose is probably one turn (2*pi) off. Never "fix" it with
+  longer timings; the messages say so.
 - An INACTIVE gripper controller still ACCEPTS goals but never answers -> without a timeout the node hangs forever.
 - The scaled_joint_trajectory_controller slows/pauses with the pendant speed slider -> no timeout on arm results.
   At reduced speed the real release velocity is lower than the YAML value (latency compensation then too large).
@@ -172,12 +229,20 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - Long-running launches (`ros2 launch ...`) block the terminal: tell me to run them in my own terminal, you run the checks.
 - Never commit `build/`, `install/`, `log/`.
 - Before running anything on the real robot: slow trajectories (2–3 s) and low pendant speed first.
+- Real robot: until the lab supervisor allows motion, only read-only checks (`ros2 control list_controllers`,
+  `ros2 action list`, topic echo, dashboard `get_*`/`program_state` services). Never send goals, never call
+  dashboard play/stop/power services.
 
 ## Next steps
 - [x] throw_node runs full cycle in sim with gripper visible (tested 2026-12-15, throw_sim + throw_lab in mock)
 - [x] Move throw_node poses/timings/action names into YAML parameters
 - [x] Feedback-based release instead of sleep
-- [ ] First real test with throw_lab.yaml: replace placeholder poses with measured ones, verify gripper action name
+- [x] Connected laptop to the UR10e + UR driver running (2026-12-16, no motion; see "Real robot status")
+- [x] check_throw: validate configs without motion (2026-12-16)
+- [ ] First real test with throw_lab.yaml (when allowed): measure windup/release/follow, check_throw READY,
+      press Play, verify controller active + gripper action name
+- [ ] Re-run the full throw_node cycle in the mock after the ThrowConfig refactor (sim couldn't run while the
+      real driver was up on 2026-12-16; constructor + abort path were tested in an isolated ROS domain)
 - [x] Release precision on the arm side: /joint_states trigger with prediction (~1-3 ms instead of ~50 ms)
 - [x] Gripper rate configurable in sim (`gripper_frequency_hz`) + `tools/measure_gripper_latency.py`
 - [ ] Real gripper: ask lab supervisor which update_rate/frequency_hz the Hand-E Modbus link (115200 baud via

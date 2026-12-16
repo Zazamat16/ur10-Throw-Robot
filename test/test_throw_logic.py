@@ -7,7 +7,7 @@ from action_msgs.msg import GoalStatus
 from control_msgs.action import ParallelGripperCommand
 import pytest
 import rclpy.logging
-from throw_robot.throw_node import Abort, crossing_time, cubic, ReleasePredictor, ThrowNode
+from throw_robot.throw_node import Abort, big_turns, crossing_time, cubic, ReleasePredictor, ThrowNode
 
 
 def node_with_gripper_result(status, stalled, reached_goal, position):
@@ -122,3 +122,11 @@ def test_crossing_time_interpolates_both_directions():
     assert crossing_time([(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)], 1.5, 1.0) == pytest.approx(1.5)
     assert crossing_time([(0.0, 0.0), (1.0, -1.0)], -0.25, -1.0) == pytest.approx(0.25)
     assert crossing_time([(0.0, 0.0), (1.0, 1.0)], 5.0, 1.0) is None
+
+
+def test_big_turns_flags_a_pose_one_turn_off():
+    pick = [4.45, -1.19, 2.13, -2.39, 4.71, 3.09]
+    sim_placeholder = [0.0, -2.20, 2.00, -1.57, -1.57, 0.0]
+    joints = [j for j, _ in big_turns(pick, sim_placeholder)]
+    assert joints == ['shoulder_pan_joint', 'wrist_2_joint']   # wrist_3 3.09 -> 0.0 is 177 deg: not > 180
+    assert big_turns(pick, [4.45, -1.90, 2.13, -2.39, 4.71, 3.09]) == []

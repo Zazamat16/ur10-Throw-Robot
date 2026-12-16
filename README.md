@@ -8,6 +8,7 @@ The drivers are existing packages (UR driver, Hand-E driver). This package only 
 | File | Purpose |
 |---|---|
 | `throw_robot/throw_node.py` | Throw cycle: pick → close → windup → swing → release mid-swing → back to pick |
+| `throw_robot/check_throw.py` | Checks a throw config without moving anything: run it before `throw_node` |
 | `throw_robot/move_arm.py` | Moves the arm through poses from `config/poses.yaml` (for testing poses) |
 | `config/throw_sim.yaml` | `throw_node` parameters for the simulation |
 | `config/throw_lab.yaml` | `throw_node` parameters for the real robot: slow and safe |
@@ -58,9 +59,23 @@ First start the UR driver and the Hand-E driver on the lab NUC (see `CLAUDE.md`)
 
 ```bash
 ros2 action list   # the arm action and the gripper action must be listed
+# 1. check only: never sends a motion command (exit code 0 = READY, 1 = NOT READY)
+ros2 run throw_robot check_throw --ros-args --params-file \
+  $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab.yaml
+# 2. execute: only after check_throw printed READY, with the same params file
 ros2 run throw_robot throw_node --ros-args --params-file \
   $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab.yaml
 ```
+
+### What `check_throw` checks
+`check_throw` runs exactly the same config checks as `throw_node` (it uses the same code). It also prints all poses and every move in degrees.
+
+If the robot driver is running, it adds some live checks. These only read; it has no way to send a motion command:
+- **First move:** the move from the robot's current position to pick is checked against the speed limit.
+- **Big turns:** it warns if any joint would turn more than 180°. That usually means a pose was recorded one full turn (360°) off.
+- **Actions and controllers:** it checks that the arm and gripper actions exist and that their controllers are active, i.e. that Play has been pressed on the pendant.
+
+Re-run it after every change to the YAML (after rebuilding). Don't run it while `throw_node` is running: both use the node name `throw_node`.
 
 ### How the node keeps the robot safe
 - **Checks before the robot moves.** The node calculates every planned move first. It does not start if a joint would go faster than `arm.max_joint_velocity`, if the swing would overshoot the windup or follow pose, or if shoulder_pan or wrist_2/3 would move during the swing.
@@ -68,7 +83,7 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - **Ctrl+C stops the arm.** It cancels the running arm goal, and the arm stops and holds its position.
 
 ## Safety rules for the first lab test
-1. **Measure the poses first.** The poses in `throw_lab.yaml` are placeholders copied from the simulation. Check every pose on the pendant against the real cell (table, walls, cables) and replace it with measured joint values.
+1. **Measure the poses first, then run `check_throw` until it prints READY.** The poses in `throw_lab.yaml` are placeholders copied from the simulation. Check every pose on the pendant against the real cell (table, walls, cables) and replace it with measured joint values.
 2. **Check the gripper action name** with `ros2 action list`, and set `gripper.action` in `throw_lab.yaml` to it.
 3. **Start slow.** Set the pendant speed slider low, run only 1 cycle, use `throw_lab.yaml` unchanged, and test without a ball first.
 4. **Keep everyone out of reach.** Keep the e-stop in hand and nobody inside the robot's reach. Also keep the throwing direction clear. Ctrl+C is a convenience, the e-stop is the real safety.

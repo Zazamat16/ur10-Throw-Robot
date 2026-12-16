@@ -8,6 +8,7 @@ Release trigger (release.trigger): 'joint_states' (default, ~500 Hz + one-shot t
 crossing) or 'feedback' (old: FollowJointTrajectory feedback, 20 Hz).
 Any rejected goal / failed action raises Abort: the node stops and leaves the robot where it is.
 """
+import math
 import signal
 import threading
 import time
@@ -132,37 +133,26 @@ def crossing_time(trace, target, direction):
     return None
 
 
-class ThrowNode(Node):
-    def __init__(self):
-        super().__init__('throw_node')
+def big_turns(start, target, limit=math.pi):
+    """Joints that would turn more than `limit` (default 180 deg) between two poses.
+
+    Usually a pose recorded one full turn (2*pi) off, e.g. wrist_2 4.71 vs -1.57.
+    """
+    return [(j, b - a) for a, b, j in zip(start, target, JOINTS) if abs(b - a) > limit]
+
+
+class ThrowConfig(Node):
+    """Parameters + all checks that need no robot. Shared by throw_node and check_throw.
+
+    Never creates action clients, so on its own it can't move anything.
+    """
+
+    def __init__(self, name='throw_node'):
+        super().__init__(name)
         self.log = self.get_logger()
+        self.notes = []          # warnings from the checks (also printed by check_throw)
         self.load_parameters()
         self.check_config()
-
-        # Main executor (this thread): actions + feedback. wait() spins it in 0.1 s steps (Ctrl+C).
-        self.exe = SingleThreadedExecutor()
-        self.exe.add_node(self)
-        self.arm_send_future = None   # set while an arm goal may be running (needed to cancel it)
-
-        # Release executor (background thread): /joint_states (~500 Hz) + the one-shot release timer
-        # on a small helper node. Its own executor spins all the time, so these callbacks run while
-        # the main thread waits for the swing. (rclpy's MultiThreadedExecutor starved them to ~10 Hz.)
-        self.release_state = None     # dict while a swing is running
-        self.latest_q = None          # latest arm positions (JOINTS order) from /joint_states
-        self.release_lock = threading.Lock()
-        self.rel_node = Node('throw_node_release')
-        self.rel_node.create_subscription(JointState, self.joint_states_topic, self.on_joint_states, 50)
-        self.rel_exe = SingleThreadedExecutor()
-        self.rel_exe.add_node(self.rel_node)
-        self.rel_thread = threading.Thread(target=self.rel_exe.spin, daemon=True)
-        self.rel_thread.start()
-
-        self.arm = ActionClient(self, FollowJointTrajectory, self.arm_action)
-        self.gripper = ActionClient(self, ParallelGripperCommand, self.gripper_action)
-        for client, name in ((self.arm, self.arm_action), (self.gripper, self.gripper_action)):
-            self.log.info(f'Waiting for action server {name} ...')
-            if not client.wait_for_server(timeout_sec=10.0):
-                raise Abort(f'action server {name} not found (check `ros2 action list` and the YAML)')
 
     # ---------------------------------------------------------------- parameters
     def param(self, name, default):
@@ -204,8 +194,12 @@ class ThrowNode(Node):
         """A rest-to-rest move (cubic, zero velocity at both ends) peaks at 1.5 * distance / time."""
         peak, joint = max((1.5 * abs(b - a) / duration, j) for a, b, j in zip(start, target, JOINTS))
         if peak > self.max_vel:
+            turn = max(abs(b - a) for a, b, j in zip(start, target, JOINTS) if j == joint)
+            hint = (f'it turns {math.degrees(turn):.0f} deg: CHECK THE POSE FIRST (one turn off?), '
+                    f'do not just make the timing longer' if turn > math.pi
+                    else 'make that timing longer')
             raise Abort(f'{what}: {joint} would reach {peak:.2f} rad/s > arm.max_joint_velocity '
-                        f'{self.max_vel} -> make that timing longer')
+                        f'{self.max_vel} -> {hint}')
         return peak
 
     def check_config(self):
@@ -267,6 +261,12 @@ class ThrowNode(Node):
 
         if errors:
             raise Abort('bad config:\n  ' + '\n  '.join(errors))
+        for what, a, b in (('pick -> windup', self.poses['pick'], w),
+                           ('follow -> pick', f, self.poses['pick'])):
+            for joint, d in big_turns(a, b):
+                notes.append(f'{what}: {joint} turns {math.degrees(d):+.0f} deg (> 180). '
+                             f'Pose recorded one turn (360 deg) off?')
+        self.notes = notes
         for note in notes:
             self.log.warn(note)
 
@@ -278,6 +278,46 @@ class ThrowNode(Node):
             f'peak swing speed {self.swing_peak:.2f} rad/s (limit {self.max_vel}), '
             f'release trigger ({self.trigger_mode}) {TRIGGER_JOINT} = {self.trigger:+.4f} rad '
             f'(release pose {r[i]:+.4f}, latency {self.latency} s)')
+
+
+class ThrowNode(ThrowConfig):
+    def __init__(self):
+        super().__init__('throw_node')
+
+        # Main executor (this thread): actions + feedback. wait() spins it in 0.1 s steps (Ctrl+C).
+        self.exe = SingleThreadedExecutor()
+        self.exe.add_node(self)
+        self.arm_send_future = None   # set while an arm goal may be running (needed to cancel it)
+
+        # Release executor (background thread): /joint_states (~500 Hz) + the one-shot release timer
+        # on a small helper node. Its own executor spins all the time, so these callbacks run while
+        # the main thread waits for the swing. (rclpy's MultiThreadedExecutor starved them to ~10 Hz.)
+        self.release_state = None     # dict while a swing is running
+        self.latest_q = None          # latest arm positions (JOINTS order) from /joint_states
+        self.release_lock = threading.Lock()
+        self.rel_node = Node('throw_node_release')
+        self.rel_node.create_subscription(JointState, self.joint_states_topic, self.on_joint_states, 50)
+        self.rel_exe = SingleThreadedExecutor()
+        self.rel_exe.add_node(self.rel_node)
+        self.rel_thread = threading.Thread(target=self.rel_exe.spin, daemon=True)
+        self.rel_thread.start()
+
+        self.arm = ActionClient(self, FollowJointTrajectory, self.arm_action)
+        self.gripper = ActionClient(self, ParallelGripperCommand, self.gripper_action)
+        try:
+            for client, name in ((self.arm, self.arm_action), (self.gripper, self.gripper_action)):
+                self.log.info(f'Waiting for action server {name} ...')
+                if not client.wait_for_server(timeout_sec=10.0):
+                    raise Abort(f'action server {name} not found (check `ros2 action list` and the YAML)')
+        except BaseException:
+            self.stop_release_thread()   # main() gets no node object to clean up -> do it here
+            raise
+
+    def stop_release_thread(self):
+        """Stop the release executor and wait for its thread (must happen before rclpy shuts down)."""
+        self.rel_exe.shutdown(timeout_sec=1.0)
+        self.rel_thread.join(timeout=2.0)
+        self.rel_node.destroy_node()
 
     # ---------------------------------------------------------------- ROS helpers
     def wait(self, future, timeout=None, what=''):
@@ -541,9 +581,7 @@ def main():
     finally:
         if node is not None:
             node.stop_arm()   # no-op unless an arm goal is still running
-            node.rel_exe.shutdown(timeout_sec=1.0)   # stops spin() in the release thread ...
-            node.rel_thread.join(timeout=2.0)        # ... wait for it before ROS shuts down
-            node.rel_node.destroy_node()
+            node.stop_release_thread()   # before rclpy shuts down, else C++ terminate (exit 250)
             node.destroy_node()
         rclpy.try_shutdown()
     return code
