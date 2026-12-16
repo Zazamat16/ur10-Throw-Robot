@@ -13,6 +13,7 @@ The drivers are existing packages (UR driver, Hand-E driver). This package only 
 | `config/throw_sim.yaml` | `throw_node` parameters for the simulation |
 | `config/throw_lab.yaml` | `throw_node` parameters for the real robot: slow and safe |
 | `launch/sim.launch.py` | UR10e mock hardware + fake Hand-E (under `/gripper`) + RViz |
+| `launch/gripper.launch.py` | Real Hand-E only (under `/gripper`): start it next to the plain UR driver |
 | `launch/lab.launch.py` | Real UR10e driver (headless) + real Hand-E via the tool flange (under `/gripper`) + RViz |
 | `config/sim_start_lab.yaml`, `urdf/ur_sim_lab_start.urdf.xacro` | Start the simulated arm where the lab robot stands (`start_at_lab_pose:=true`) |
 | `team.repos` | Third-party source packages, imported with `vcs import` |
@@ -73,7 +74,16 @@ In simulation `NO BALL?` is always logged, because the fake gripper has no ball.
 
 ## Run on the real robot
 
-Go through the [pendant checklist](#pendant-checklist) first. Then start both drivers with one launch file:
+Go through the [pendant checklist](#pendant-checklist) first. If your lab uses a ROS domain, set it in **every** terminal (e.g. `export ROS_DOMAIN_ID=30`).
+
+**Option A (used for the first real test):** start the plain UR driver (External Control program on the pendant, then Play), and the gripper next to it:
+```bash
+ros2 launch ur_robot_driver ur_control.launch.py ur_type:=ur10e robot_ip:=<ip>   # terminal 1, then press Play
+ros2 launch throw_robot gripper.launch.py                                        # terminal 2: wait for "Hand-E successfully activated"
+```
+Don't start the Hand-E driver's own launch file next to the UR driver. It uses the absolute names `/controller_manager` and `/robot_description`, the same names the UR driver uses. A namespace can't change absolute names, so the gripper action disappears. `gripper.launch.py` starts the same driver programs under `/gripper` instead.
+
+**Option B:** start both drivers with one launch file:
 
 ```bash
 # Terminal 1 (keep it running): UR driver + Hand-E driver + RViz
@@ -167,10 +177,16 @@ After every swing the node logs `RELEASE ERROR`: how far the "open" command was 
 
 The delay is always between one and two control cycles. `gripper.latency` can compensate for the mean, but not for the spread. At 10 Hz the spread alone is much larger than the arm-side release error, so a higher gripper rate on the real robot is the real fix (to be agreed with the lab supervisor).
 
-On the real gripper (arm stays still; keep fingers out of the gripper):
+On the real gripper (`gripper.launch.py` or `lab.launch.py` running; the arm stays still; keep your fingers out of the gripper). The defaults already match the `/gripper/...` names:
 ```bash
-ros2 action list; ros2 topic list            # find the gripper action and joint_states topic
-python3 ~/ros2_ws/src/throw_robot/tools/measure_gripper_latency.py -n 20 \
-  --action /gripper_action_controller/gripper_cmd --joint-states /joint_states
+python3 ~/ros2_ws/src/throw_robot/tools/measure_gripper_latency.py -n 20
 ```
+First real measurement (2026-12-16, 10 Hz, 5 open/close pairs over the tool flange):
+
+| Command | Mean | Range | Std | Median |
+|---|---|---|---|---|
+| open | 250 ms | 207–323 ms | 47 ms | 227 ms |
+| close | 287 ms | 225–368 ms | 67 ms | 250 ms |
+
+That is about 100 ms more than the 10 Hz simulation, because Modbus, the tool flange and socat all add time. `gripper.latency` is still `0.0`. Measure 20 pairs, then set it to the mean of the open delay (about 0.25 s).
 This measures the delay until the motion shows up in ROS. The mechanical delay of the fingers comes on top; it needs e.g. a slow-motion video.

@@ -108,9 +108,15 @@ def main():
     else:
         print(f'  no arm positions on {node.joint_states_topic} (driver not running?) -> skipped')
 
-    time.sleep(1.0)   # give discovery a moment before listing actions
-    rclpy.spin_once(node, timeout_sec=0.5)
-    actions = {name for name, _ in get_action_names_and_types(node)}
+    # Discovery (learning which other nodes/actions exist) takes a while in a fresh process, longer with several
+    # controller managers -> keep looking for up to 10 s (throw_node's wait_for_server also waits 10 s).
+    wanted = {node.arm_action, node.gripper_action}
+    deadline = time.monotonic() + 10.0
+    while True:
+        rclpy.spin_once(node, timeout_sec=0.2)
+        actions = {name for name, _ in get_action_names_and_types(node)}
+        if wanted <= actions or time.monotonic() > deadline:
+            break
     for label, action in (('arm', node.arm_action), ('gripper', node.gripper_action)):
         if action not in actions:
             problems.append(f'{label} action {action} not found (driver not running / wrong name in YAML?)')

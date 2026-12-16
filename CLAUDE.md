@@ -28,6 +28,8 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
                                   (args gripper_frequency_hz (default 10), start_at_lab_pose (default false))
     launch/lab.launch.py       <- REAL UR10e (ur_control, headless, RViz) + REAL Hand-E via tool flange under /gripper
                                   (args kinematics_params_file REQUIRED, robot_ip, gripper_frequency_hz)
+    launch/gripper.launch.py   <- REAL Hand-E ONLY under /gripper (args robot_ip, gripper_frequency_hz); run NEXT TO
+                                  the plain UR driver; lab.launch.py includes it
     config/sim_start_lab.yaml  <- mock start pose for start_at_lab_pose:=true (= real robot pose 2026-12-16)
     urdf/ur_sim_lab_start.urdf.xacro <- original UR xacro + that start pose (xacro: first arg value wins);
                                   passed to ur_control as description_file (generated URDF diffed: only
@@ -129,9 +131,10 @@ On the NUC add `--action <gripper action> --joint-states <topic>` (default `/gri
   GATE before every commit (fails on any hit, so the commit only runs when clean; patterns written with [..] so
   this line does not match itself; laptop name pattern is the full name, not just its first 4 letters, which also
   match the public GitHub username):
-  `git add -A && ! git grep --cached -niE 'b[a]rten|m[o]ritz|kit[.]edu|p[r]ivaterelay|y[a]paq|z[a]za-laptop|e[n]p2s0' && ! git grep --cached -nE '192[.]168[.]' -- . ':!launch/lab.launch.py' && git commit ...`
-  The robot IP is PUBLIC only as the robot_ip default in launch/lab.launch.py (my decision 2026-12-16: private lab
-  network address, low risk); everywhere else the lab LAN addresses stay out of the repo (gate exception = that file).
+  `git add -A && ! git grep --cached -niE 'b[a]rten|m[o]ritz|kit[.]edu|p[r]ivaterelay|y[a]paq|z[a]za-laptop|e[n]p2s0' && ! git grep --cached -nE '192[.]168[.]' -- . ':!launch/lab.launch.py' ':!launch/gripper.launch.py' && git commit ...`
+  The robot IP is PUBLIC only as the robot_ip default in launch/lab.launch.py and launch/gripper.launch.py (my
+  decision 2026-12-16: private lab network address, low risk); everywhere else the lab LAN addresses stay out of
+  the repo (gate exceptions = those two files).
 - Git identity (global): Azamat Katymgali <GitHub noreply address>, never the private email.
 - Tests: `python3 -m pytest src/throw_robot/test/test_throw_logic.py` (from ~/ros2_ws, sourced).
   `test_flake8`/`test_pep257` (ament style) fail on existing code (docstring/import style only) -> TODO cleanup.
@@ -183,8 +186,33 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - [ ] Speed slider low for first runs.
 
 ## Real robot status (2026-12-16)
-**NOT ALLOWED to run anything that moves the robot yet** (no throw_node, no move_arm, no Play on the pendant for
-our programs) until the lab supervisor allows it. Only connecting + read-only checks.
+**Motion ONLY with the lab supervisor present and agreeing** (first supervised motion test 2026-12-16, see below).
+Without them: only connecting + read-only checks. Claude never sends goals to the real robot itself.
+
+### Working real-robot start (used 2026-12-16 with lab supervisor (IMI)) -- all terminals: `export ROS_DOMAIN_ID=30`
+```bash
+export ROS_DOMAIN_ID=30          # EVERY terminal (lab setting, NOT in ~/.bashrc); check: echo $ROS_DOMAIN_ID
+# Pendant: robot ON + brakes released (RUNNING), gripper checklist, load ExternalControl.urp, slider low
+ros2 launch ur_robot_driver ur_control.launch.py ur_type:=ur10e robot_ip:=<ROBOT_IP>    # T1, then Play on pendant
+ros2 launch throw_robot gripper.launch.py                                                 # T2, wait "Hand-E successfully activated"
+ros2 run throw_robot check_throw --ros-args --params-file ~/ros2_ws/src/throw_robot/config/throw_lab.yaml -p arm.allow_real_robot:=true
+python3 ~/ros2_ws/src/throw_robot/tools/measure_gripper_latency.py -n 5                  # gripper only
+ros2 run throw_robot throw_node  --ros-args --params-file ~/ros2_ws/src/throw_robot/config/throw_lab.yaml -p arm.allow_real_robot:=true
+# stop: Ctrl+C throw_node -> Ctrl+C gripper -> Stop on pendant -> Ctrl+C UR driver
+```
+(lab.launch.py = alternative: headless + calibration file + gripper in one launch; not used yet.)
+
+### First supervised real test (2026-12-16, lab supervisor present, slider ~33 %, no ball) -> everything worked
+- check_throw: TARGET REAL ROBOT, READY (after the discovery-wait fix below).
+- Real gripper delay, 10 Hz, 5 pairs (measure_gripper_latency.py): open mean 250 ms (207-323, std 47, median 227),
+  close 287 ms (225-368, std 67, median 250); final positions open 24.7 mm, closed 0.5 mm.
+  ~100 ms more than the 10 Hz mock (149 ms): Modbus over tool flange + socat + finger mechanics.
+- throw_node full cycle with throw_lab.yaml (computed poses): all moves OK, no collision. Times ~3x the plan
+  (swing 12.2 s instead of 4 s, release at 0.26 rad/s instead of 0.8) = speed scaling ~33 %. RELEASE ERROR
+  +0.60 ms = 0.2 mrad. NO BALL? (no ball; fingers closed to 3.0 mm, reached_goal with 10 mm tolerance).
+- gripper.latency still 0.0 -> fingers start opening ~0.25 s after the release pose: ~0.065 rad late at 0.26 rad/s,
+  ~0.2 rad (11 deg) at full 0.8 rad/s. Candidate: gripper.latency 0.25 (better: measure -n 20 first). Spread
+  +-47 ms can't be compensated -> higher gripper_frequency_hz is the real fix (ask lab supervisor (IMI) what the flange link takes).
 
 What was done (my exact steps):
 1. Network: Ubuntu Settings -> Network -> Wired, IPv4 manual: laptop IP in the robot's subnet (see private notes).
@@ -284,6 +312,13 @@ Before the first motion (when allowed):
   restart the launch. Missing kinematics_params_file -> launch refuses; the file path reaches ur_rsp's xacro.
 - ur_control arg is `headless_mode` (not `headless`); `kinematics_params_file` is declared in the included
   ur_rsp.launch.py but can be passed to ur_control (launch configurations reach nested includes).
+- Lab terminals use ROS_DOMAIN_ID=30 (set by hand, not in ~/.bashrc). A terminal without it sees no robot
+  (throw_node: UNKNOWN -> refuses; safe but confusing). Claude's read-only checks also need `export ROS_DOMAIN_ID=30`.
+- Hand-E driver's OWN launch + UR driver = gripper action disappears (both use absolute /controller_manager and
+  /robot_description; PushRosNamespace can't fix absolute names) -> use launch/gripper.launch.py (starts the same
+  3 driver programs itself under /gripper, spawner pointed at /gripper/controller_manager).
+- check_throw said "gripper action not found" while it existed: it waited only ~1.5 s for discovery (fresh process,
+  second controller manager discovered later). Fix 2026-12-16: poll up to 10 s for both actions.
 - Speed-check failure with a joint turning > 180 deg: the pose is probably one turn (2*pi) off. Never "fix" it with
   longer timings; the messages say so.
 - An INACTIVE gripper controller still ACCEPTS goals but never answers -> without a timeout the node hangs forever.
@@ -310,8 +345,10 @@ Before the first motion (when allowed):
 - [x] check_throw: validate configs without motion (2026-12-16)
 - [x] launch/lab.launch.py: real UR (headless) + real Hand-E via tool flange/socat (2026-12-16, tested with fake IP)
 - [ ] Extract the robot calibration (ur_calibration) -> kinematics_params_file
-- [ ] First real test with throw_lab.yaml (when allowed): pendant checklist, lab.launch.py, check_throw READY
-      (TARGET: REAL ROBOT), verify gripper activation + /gripper action, then throw_node -p arm.allow_real_robot:=true
+- [x] First real test with throw_lab.yaml (2026-12-16, supervised, ~33 % speed, no ball): full cycle OK,
+      real gripper activated + measured (open ~250 ms at 10 Hz)
+- [ ] gripper.latency: measure -n 20, then set (~0.25 s); ask lab supervisor (IMI) about a higher gripper_frequency_hz
+- [ ] First throw WITH a ball (supervised); then raise the slider in small steps
 - [x] Re-run the full throw_node cycle in the mock after the ThrowConfig refactor (2026-12-16, domain 77)
 - [ ] Show the lab motion to the lab supervisor in RViz (sim.launch.py start_at_lab_pose:=true)
 - [x] Release precision on the arm side: /joint_states trigger with prediction (~1-3 ms instead of ~50 ms)

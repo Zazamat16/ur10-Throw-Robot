@@ -7,7 +7,7 @@ UR part: ur_robot_driver ur_control.launch.py, global namespace (/controller_man
   but the robot must be in REMOTE CONTROL mode. The arm controller can then be active as soon as it connects.
   use_tool_communication stays false: the gripper's own socat (below) creates /tmp/ttyUR, not the UR driver
   (two socat processes on the same path would clash).
-Gripper part: Hand-E driver under /gripper (same reason as in sim.launch.py: its files hard-code absolute
+Gripper part (launch/gripper.launch.py, included): Hand-E driver under /gripper (same reason as in sim.launch.py: its files hard-code absolute
   /controller_manager and /robot_description). Real hardware over the tool flange RS485:
   the Hand-E hardware plugin itself forks `socat pty,link=/tmp/ttyUR,... tcp:<robot_ip>:54321` in on_init
   (robotiq_hande_driver hardware/src/socat_manager.cpp). socat is a child process of ros2_control_node, not a
@@ -16,12 +16,9 @@ Gripper part: Hand-E driver under /gripper (same reason as in sim.launch.py: its
   may move. Fingers empty, hands away.
 """
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution
-from launch_ros.actions import Node, PushRosNamespace
-from launch_ros.descriptions import ParameterValue
-from launch_ros.parameter_descriptions import ParameterFile
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -53,41 +50,11 @@ def generate_launch_description():
         }.items(),
     )
 
-    gripper_description = Command([
-        FindExecutable(name='xacro'), ' ',
-        PathJoinSubstitution([FindPackageShare('robotiq_hande_description'),
-                              'urdf', 'robotiq_hande_gripper.urdf.xacro']),
-        ' use_fake_hardware:=false',
-        ' tty_port:=/tmp/ttyUR',
-        ' create_socat_tty:=true',
-        ' socat_ip_address:=', robot_ip,
-        ' socat_port:=54321',
-        ' frequency_hz:=', gripper_hz,
-    ])
-    gripper_controllers = ParameterFile(
-        PathJoinSubstitution([FindPackageShare('robotiq_hande_driver'),
-                              'bringup', 'config', 'hande_controller.yaml']),
-        allow_substs=True,
+    # Gripper: the same file you can start on its own next to a plain UR driver
+    gripper = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(PathJoinSubstitution(
+            [FindPackageShare('throw_robot'), 'launch', 'gripper.launch.py'])),
+        launch_arguments={'robot_ip': robot_ip, 'gripper_frequency_hz': gripper_hz}.items(),
     )
-    gripper = GroupAction([
-        PushRosNamespace('gripper'),
-        Node(
-            package='controller_manager', executable='ros2_control_node',
-            # second entry overrides update_rate: 10 from the driver's hande_controller.yaml
-            parameters=[gripper_controllers, {'update_rate': ParameterValue(gripper_hz, value_type=int)}],
-            remappings=[('~/robot_description', 'robot_description')],  # -> /gripper/robot_description
-            output='both',
-        ),
-        Node(
-            package='robot_state_publisher', executable='robot_state_publisher',
-            parameters=[{'robot_description': ParameterValue(gripper_description, value_type=str)}],
-            output='both',
-        ),
-        Node(
-            package='controller_manager', executable='spawner',
-            arguments=['joint_state_broadcaster', 'gripper_action_controller',
-                       '--controller-manager', '/gripper/controller_manager'],
-        ),
-    ])
 
     return LaunchDescription(args + [ur, gripper])
