@@ -7,7 +7,8 @@ from action_msgs.msg import GoalStatus
 from control_msgs.action import ParallelGripperCommand
 import pytest
 import rclpy.logging
-from throw_robot.throw_node import Abort, big_turns, crossing_time, cubic, ReleasePredictor, ThrowNode
+from throw_robot.throw_node import (Abort, big_turns, crossing_time, cubic, hardware_kind, ReleasePredictor,
+                                   robot_refusal, ThrowNode)
 
 
 def node_with_gripper_result(status, stalled, reached_goal, position):
@@ -130,3 +131,22 @@ def test_big_turns_flags_a_pose_one_turn_off():
     joints = [j for j, _ in big_turns(pick, sim_placeholder)]
     assert joints == ['shoulder_pan_joint', 'wrist_2_joint']   # wrist_3 3.09 -> 0.0 is 177 deg: not > 180
     assert big_turns(pick, [4.45, -1.90, 2.13, -2.39, 4.71, 3.09]) == []
+
+
+MOCK_URDF = '<ros2_control name="ur10e" type="system">\n  <hardware>\n    <plugin>mock_components/GenericSystem</plugin>'
+REAL_URDF = '<ros2_control name="ur10e" type="system">\n  <hardware>\n    <plugin>ur_robot_driver/URPositionHardwareInterface</plugin>'
+
+
+def test_hardware_kind_tells_mock_from_real():
+    assert hardware_kind(MOCK_URDF) == ('sim', ['mock_components/GenericSystem'])
+    assert hardware_kind(REAL_URDF) == ('real', ['ur_robot_driver/URPositionHardwareInterface'])
+    assert hardware_kind(MOCK_URDF + REAL_URDF)[0] == 'real'     # any real hardware -> real
+    assert hardware_kind('<robot/>')[0] == 'unknown'
+    assert hardware_kind(None)[0] == 'unknown'
+
+
+def test_real_or_unknown_robot_refused_unless_allowed():
+    assert robot_refusal('sim', [], allowed=False) is None
+    assert 'REAL ROBOT' in robot_refusal('real', ['ur_robot_driver/URPositionHardwareInterface'], allowed=False)
+    assert 'UNKNOWN' in robot_refusal('unknown', [], allowed=False)
+    assert robot_refusal('real', ['x'], allowed=True) is None

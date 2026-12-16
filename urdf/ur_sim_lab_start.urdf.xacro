@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- The unchanged UR description from ur_robot_driver, only with another start pose for the MOCK hardware.
+     xacro keeps the FIRST value an argument gets, so this default wins over the one in ur.urdf.xacro.
+     Used by sim.launch.py start_at_lab_pose:=true (passed to ur_rsp.launch.py as description_file). -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="$(arg name)">
+  <xacro:arg name="name" default="ur"/>
+  <xacro:arg name="initial_positions_file" default="$(find throw_robot)/config/sim_start_lab.yaml"/>
+  <xacro:include filename="$(find ur_robot_driver)/urdf/ur.urdf.xacro"/>
+</robot>

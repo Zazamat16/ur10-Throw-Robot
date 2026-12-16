@@ -17,7 +17,7 @@ from controller_manager_msgs.srv import ListControllers
 from rclpy.action import get_action_names_and_types
 from rclpy.wait_for_message import wait_for_message
 from sensor_msgs.msg import JointState
-from throw_robot.throw_node import Abort, big_turns, JOINTS, ThrowConfig
+from throw_robot.throw_node import Abort, big_turns, detect_robot, JOINTS, robot_refusal, ThrowConfig
 
 
 def controller_of(action):
@@ -77,6 +77,15 @@ def main():
 
     # ---- live, read-only checks
     print('\nLive checks (read-only):')
+    kind, plugins = detect_robot(node, node.description_topic)
+    banner = {'sim': 'SIMULATION', 'real': 'REAL ROBOT', 'unknown': 'UNKNOWN (treated as real)'}[kind]
+    print(f'  ######## TARGET: {banner} ({", ".join(plugins) or "no " + node.description_topic}) ########')
+    refusal = robot_refusal(kind, plugins, node.allow_real)
+    if refusal:
+        problems.append(refusal)
+    elif kind != 'sim':
+        warnings.append('REAL ROBOT and arm.allow_real_robot=true: throw_node WILL move the real arm. '
+                        'Low pendant speed, hand on the e-stop.')
     pos = {}
     for _ in range(5):   # skip messages without the arm (e.g. a gripper on the same topic)
         ok, msg = wait_for_message(JointState, node, node.joint_states_topic, time_to_wait=3.0)

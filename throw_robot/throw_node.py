@@ -9,6 +9,7 @@ crossing) or 'feedback' (old: FollowJointTrajectory feedback, 20 Hz).
 Any rejected goal / failed action raises Abort: the node stops and leaves the robot where it is.
 """
 import math
+import re
 import signal
 import threading
 import time
@@ -19,11 +20,14 @@ from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.exceptions import InvalidParameterTypeException, ParameterUninitializedException
 from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
+from rclpy.wait_for_message import wait_for_message
 from action_msgs.msg import GoalStatus
 from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory, ParallelGripperCommand
 from sensor_msgs.msg import JointState
+from std_msgs.msg import String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
@@ -141,6 +145,37 @@ def big_turns(start, target, limit=math.pi):
     return [(j, b - a) for a, b, j in zip(start, target, JOINTS) if abs(b - a) > limit]
 
 
+# ---------------------------------------------------------------- sim or real robot?
+SIM_PLUGINS = ('mock_components/', 'gz_ros2_control/', 'ign_ros2_control/', 'fake_components/')
+
+
+def hardware_kind(description):
+    """Classify a URDF by its ros2_control <hardware><plugin>: ('sim' | 'real' | 'unknown', plugins).
+    The UR mock uses mock_components/GenericSystem, the real arm ur_robot_driver/URPositionHardwareInterface.
+    Anything that is not clearly a simulator counts as real (fail-safe)."""
+    plugins = re.findall(r'<hardware>\s*<plugin>\s*([^<\s]+)', description or '')
+    if not plugins:
+        return 'unknown', plugins
+    return ('sim' if all(pl.startswith(SIM_PLUGINS) for pl in plugins) else 'real'), plugins
+
+
+def detect_robot(node, topic='/robot_description', timeout=5.0):
+    """Read the arm's robot_description (latched topic) -> hardware_kind(). Read-only."""
+    qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+    ok, msg = wait_for_message(String, node, topic, qos_profile=qos, time_to_wait=timeout)
+    return hardware_kind(msg.data if ok else None)
+
+
+def robot_refusal(kind, plugins, allowed, program='throw_node'):
+    """Error text if `program` must not move this robot, else None."""
+    if kind == 'sim' or allowed:
+        return None
+    what = (f'REAL ROBOT ({", ".join(plugins)})' if kind == 'real'
+            else 'robot type UNKNOWN (no robot_description received; treated as real)')
+    return (f'{what} but arm.allow_real_robot is false -> {program} refuses to move it. Only with the lab '
+            f"supervisor's OK: add -p arm.allow_real_robot:=true")
+
+
 class ThrowConfig(Node):
     """Parameters + all checks that need no robot. Shared by throw_node and check_throw.
 
@@ -173,6 +208,9 @@ class ThrowConfig(Node):
             'arm.action', '/scaled_joint_trajectory_controller/follow_joint_trajectory')
         self.joint_states_topic = self.param('arm.joint_states_topic', '/joint_states')
         self.max_vel = self.param('arm.max_joint_velocity', need_float)
+        # Safety interlock: without it, throw_node only moves a SIMULATED arm (see detect_robot)
+        self.allow_real = self.param('arm.allow_real_robot', False)
+        self.description_topic = self.param('arm.description_topic', '/robot_description')
         self.gripper_action = self.param('gripper.action', Parameter.Type.STRING)
         self.gripper_joint = self.param('gripper.joint', 'robotiq_hande_left_finger_joint')
         self.gripper_open = self.param('gripper.open_position', 0.025)
@@ -283,6 +321,15 @@ class ThrowConfig(Node):
 class ThrowNode(ThrowConfig):
     def __init__(self):
         super().__init__('throw_node')
+
+        # Sim or real? Checked BEFORE any action client exists, so a refusal can't send anything.
+        kind, plugins = detect_robot(self, self.description_topic)
+        self.log.info(f'Robot: {kind.upper()} ({", ".join(plugins) or "no " + self.description_topic})')
+        refusal = robot_refusal(kind, plugins, self.allow_real)
+        if refusal:
+            raise Abort(refusal)
+        if kind != 'sim':
+            self.log.warn('REAL ROBOT, allowed by arm.allow_real_robot=true: low pendant speed, hand on the e-stop')
 
         # Main executor (this thread): actions + feedback. wait() spins it in 0.1 s steps (Ctrl+C).
         self.exe = SingleThreadedExecutor()

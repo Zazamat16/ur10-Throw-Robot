@@ -1,0 +1,9 @@
+# Start pose of the SIMULATED arm with `sim.launch.py start_at_lab_pose:=true` (radians).
+# = real UR10e position read on 2026-12-16 (read-only), so the sim starts where the lab robot stands and
+# throw_lab.yaml's first move (current -> pick) is the same as in the lab. Edit freely: only used by the mock.
+shoulder_pan_joint: 4.4364
+shoulder_lift_joint: -1.8275
+elbow_joint: 1.8392
+wrist_1_joint: -1.5674
+wrist_2_joint: 4.7338
+wrist_3_joint: 3.0829

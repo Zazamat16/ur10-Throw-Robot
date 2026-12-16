@@ -4,6 +4,7 @@ from rclpy.action import ActionClient
 from control_msgs.action import FollowJointTrajectory
 from trajectory_msgs.msg import JointTrajectoryPoint
 from builtin_interfaces.msg import Duration
+from throw_robot.throw_node import Abort, detect_robot, robot_refusal
 
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
           'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
@@ -12,6 +13,13 @@ JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
 class MoveArm(Node):
     def __init__(self):
         super().__init__('move_arm')
+        # Same interlock as throw_node (move_arm has no speed checks at all -> sim only by default)
+        self.declare_parameter('arm.allow_real_robot', False)
+        kind, plugins = detect_robot(self)
+        self.get_logger().info(f'Robot: {kind.upper()} ({", ".join(plugins) or "no /robot_description"})')
+        refusal = robot_refusal(kind, plugins, self.get_parameter('arm.allow_real_robot').value, 'move_arm')
+        if refusal:
+            raise Abort(refusal)
         self.client = ActionClient(
             self, FollowJointTrajectory,
             '/scaled_joint_trajectory_controller/follow_joint_trajectory')
@@ -49,7 +57,12 @@ class MoveArm(Node):
 
 def main():
     rclpy.init()
-    node = MoveArm()
+    try:
+        node = MoveArm()
+    except Abort as e:
+        rclpy.logging.get_logger('move_arm').error(f'ABORTED: {e}')
+        rclpy.try_shutdown()
+        return 1
 
     goal_future = node.send(node.poses)
     rclpy.spin_until_future_complete(node, goal_future)

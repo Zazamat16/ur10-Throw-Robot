@@ -1,7 +1,8 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, GroupAction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import (Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution,
+                                  PythonExpression)
 from launch_ros.actions import Node, PushRosNamespace
 from launch_ros.descriptions import ParameterValue
 from launch_ros.parameter_descriptions import ParameterFile
@@ -20,7 +21,17 @@ def generate_launch_description():
         description='Hand-E controller_manager update_rate and driver frequency_hz (Hz)')
     gripper_hz = LaunchConfiguration('gripper_frequency_hz')
 
-    # UR10e mock: unchanged, global namespace
+    # Start pose of the mock arm. false: UR default (upright, base 0). true: config/sim_start_lab.yaml
+    # (where the real robot stands), via our wrapper xacro = the original UR xacro + other start pose.
+    start_arg = DeclareLaunchArgument(
+        'start_at_lab_pose', default_value='false', choices=['true', 'false'],
+        description='Start the mock arm at config/sim_start_lab.yaml instead of the UR default pose')
+    ur_xacro = PathJoinSubstitution([FindPackageShare('ur_robot_driver'), 'urdf', 'ur.urdf.xacro'])
+    lab_xacro = PathJoinSubstitution([FindPackageShare('throw_robot'), 'urdf', 'ur_sim_lab_start.urdf.xacro'])
+    description_file = PythonExpression(
+        ["'", lab_xacro, "' if '", LaunchConfiguration('start_at_lab_pose'), "' == 'true' else '", ur_xacro, "'"])
+
+    # UR10e mock: global namespace
     ur = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(PathJoinSubstitution(
             [FindPackageShare('ur_robot_driver'), 'launch', 'ur_control.launch.py'])),
@@ -29,6 +40,7 @@ def generate_launch_description():
             'robot_ip': '0.0.0.0',
             'use_mock_hardware': 'true',
             'launch_rviz': 'false',  # we start our own RViz below (shows arm + gripper)
+            'description_file': description_file,
         }.items(),
     )
 
@@ -75,4 +87,4 @@ def generate_launch_description():
         output='log',
     )
 
-    return LaunchDescription([tf_prefix_arg, gripper_hz_arg, ur, gripper, rviz])
+    return LaunchDescription([tf_prefix_arg, gripper_hz_arg, start_arg, ur, gripper, rviz])

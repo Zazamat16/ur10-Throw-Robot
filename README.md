@@ -13,6 +13,8 @@ The drivers are existing packages (UR driver, Hand-E driver). This package only 
 | `config/throw_sim.yaml` | `throw_node` parameters for the simulation |
 | `config/throw_lab.yaml` | `throw_node` parameters for the real robot: slow and safe |
 | `launch/sim.launch.py` | UR10e mock hardware + fake Hand-E (under `/gripper`) + RViz |
+| `launch/lab.launch.py` | Real UR10e driver (headless) + real Hand-E via the tool flange (under `/gripper`) + RViz |
+| `config/sim_start_lab.yaml`, `urdf/ur_sim_lab_start.urdf.xacro` | Start the simulated arm where the lab robot stands (`start_at_lab_pose:=true`) |
 | `team.repos` | Third-party source packages, imported with `vcs import` |
 | `test/test_throw_logic.py` | Offline tests: grasp check, swing spline maths, release predictor |
 | `tools/measure_gripper_latency.py` | Measures the gripper delay from command to finger motion (simulation and real gripper) |
@@ -53,21 +55,58 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 ```
 
 You can override single parameters after the params file, e.g. `-p cycles:=1 -p gripper.latency:=0.05`.
+
+### Preview the lab motion in simulation
+This runs the real robot's config (`throw_lab.yaml`) on the simulated arm, so you can see the motion before the real test. Never run the simulation while the real robot driver is running: both use the same action names, so a command could reach the real robot. Stop the real driver first, or use a separate `ROS_DOMAIN_ID`.
+
+```bash
+# Terminal 1: the arm starts where the lab robot stands (config/sim_start_lab.yaml)
+ros2 launch throw_robot sim.launch.py start_at_lab_pose:=true
+
+# Terminal 2: the lab config, unchanged (sim and lab both put the gripper under /gripper)
+ros2 run throw_robot check_throw --ros-args --params-file ~/ros2_ws/src/throw_robot/config/throw_lab.yaml
+ros2 run throw_robot throw_node  --ros-args --params-file ~/ros2_ws/src/throw_robot/config/throw_lab.yaml
+```
+
+The simulation shows the robot's motion: its path, its speeds, and where it starts and stops. It does not know the lab: tables, walls, cables and people are not modeled, and the simulated arm moves through anything. Clearances in the real cell must still be checked on the real robot, at low pendant speed.
 In simulation `NO BALL?` is always logged, because the fake gripper has no ball.
 
 ## Run on the real robot
 
-First start the UR driver and the Hand-E driver on the lab NUC (see `CLAUDE.md`). Then run:
+Go through the [pendant checklist](#pendant-checklist) first. Then start both drivers with one launch file:
 
 ```bash
-ros2 action list   # the arm action and the gripper action must be listed
+# Terminal 1 (keep it running): UR driver + Hand-E driver + RViz
+ros2 launch throw_robot lab.launch.py kinematics_params_file:=<calibration.yaml>   # optional: robot_ip:=<ip>
+```
+
+What the launch file does:
+- **`kinematics_params_file` is required.** It is this robot's factory calibration. Extract it once, with the robot connected, and keep the file:
+  ```bash
+  ros2 launch ur_calibration calibration_correction.launch.py robot_ip:=<ip> target_filename:=$HOME/ur10e_calibration.yaml
+  ```
+- **The UR driver runs in headless mode.** The driver sends the robot program itself, so you don't load External Control on the pendant. The robot must be in **Remote Control** mode, and the arm controller becomes active as soon as the driver connects.
+- **The gripper is reached through the tool flange.** The Hand-E driver's hardware plugin starts `socat` itself, which links `/tmp/ttyUR` to `<robot_ip>:54321`. `use_tool_communication` stays `false`, so the UR driver doesn't start a second socat on the same path.
+- **⚠️ The gripper fingers may move when the driver starts.** On startup the Hand-E driver sends the Robotiq activation sequence (reset + activate). Keep the fingers empty and your hands away.
+- **`gripper_frequency_hz`** (default 10) sets the Modbus polling rate and the gripper controller rate.
+
+Then, in terminal 2:
+
+```bash
+ros2 action list   # the arm action and /gripper/gripper_action_controller/gripper_cmd must be listed
 # 1. check only: never sends a motion command (exit code 0 = READY, 1 = NOT READY)
 ros2 run throw_robot check_throw --ros-args --params-file \
-  $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab.yaml
+  $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab.yaml -p arm.allow_real_robot:=true
 # 2. execute: only after check_throw printed READY, with the same params file
 ros2 run throw_robot throw_node --ros-args --params-file \
-  $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab.yaml
+  $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab.yaml -p arm.allow_real_robot:=true
 ```
+
+**`arm.allow_real_robot`** is a safety interlock. At startup, `throw_node` and `move_arm` read `/robot_description` and look at the ros2_control hardware plugin:
+- `mock_components/GenericSystem` means simulation; it may be moved.
+- Anything else, such as `ur_robot_driver/URPositionHardwareInterface`, means the real robot. If no description arrives at all, the robot counts as real too.
+
+The real robot is moved only with `-p arm.allow_real_robot:=true`. Both YAML files say `false`, so the flag is set on the command line, on purpose, each time. `check_throw` shows the target at the top of its live checks (`TARGET: SIMULATION` or `TARGET: REAL ROBOT`).
 
 ### What `check_throw` checks
 `check_throw` runs exactly the same config checks as `throw_node` (it uses the same code). It also prints all poses and every move in degrees.
@@ -81,12 +120,22 @@ Re-run it after every change to the YAML. Editing an existing YAML needs no rebu
 
 ### How the node keeps the robot safe
 - **Checks before the robot moves.** The node calculates every planned move first. It does not start if a joint would go faster than `arm.max_joint_velocity`, if the swing would overshoot the windup or follow pose, or if shoulder_pan or wrist_2/3 would move during the swing.
+- **Simulation unless told otherwise.** Without `arm.allow_real_robot:=true` it refuses to move a real arm (see above). It checks this before it creates any action client.
 - **Stops on any error.** A rejected goal, an arm error, a gripper that doesn't open, or a gripper that doesn't answer within `gripper.timeout` stops the node. The robot stays where it is.
 - **Ctrl+C stops the arm.** It cancels the running arm goal, and the arm stops and holds its position.
 
+## Pendant checklist
+Check these on the teach pendant before you start `lab.launch.py`:
+- [ ] The robot is in **Remote Control** mode. Headless mode needs it.
+- [ ] **Installation → General → Tool I/O:** *Controlled by* is set to **User**.
+- [ ] **Tool I/O communication interface:** baud rate **115200**, parity **None**, stop bits **One**, RX idle chars **1.5**, TX idle chars **3.5**.
+- [ ] The **RS485 URCap** is installed. It forwards the tool RS485 to TCP port 54321.
+- [ ] The **Robotiq URCap** is **not** installed. It would talk to the gripper itself and conflict with our driver.
+- [ ] The speed slider is low for the first runs.
+
 ## Safety rules for the first lab test
-1. **Measure the poses first, then run `check_throw` until it prints READY.** The poses in `throw_lab.yaml` are placeholders copied from the simulation. Check every pose on the pendant against the real cell (table, walls, cables) and replace it with measured joint values.
-2. **Check the gripper action name** with `ros2 action list`, and set `gripper.action` in `throw_lab.yaml` to it.
+1. **Verify the poses first, then run `check_throw` until it prints READY.** `pick` was measured on the robot. `windup`, `release` and `follow` were computed with forward kinematics and tested in simulation (`start_at_lab_pose:=true`), but not yet on the real robot. The simulation doesn't know the cell, so check every pose against the real table, walls and cables at low pendant speed.
+2. **Check the gripper action** with `ros2 action list`: `lab.launch.py` provides `/gripper/gripper_action_controller/gripper_cmd`, which is what `throw_lab.yaml` expects.
 3. **Start slow.** Set the pendant speed slider low, run only 1 cycle, use `throw_lab.yaml` unchanged, and test without a ball first.
 4. **Keep everyone out of reach.** Keep the e-stop in hand and nobody inside the robot's reach. Also keep the throwing direction clear. Ctrl+C is a convenience, the e-stop is the real safety.
 5. **Raise speeds in small steps.** Change only `swing.release_velocity` and `timing.*`, never `arm.max_joint_velocity` first. Never use `throw_sim.yaml` on the real robot: its swing (2.5 rad/s) is faster than the UR10e shoulder can go (2.09 rad/s).
