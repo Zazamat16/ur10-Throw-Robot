@@ -105,6 +105,10 @@ On the NUC add `--action <gripper action> --joint-states <topic>` (default `/gri
   (the last part deletes the private block: robot IP, laptop name/interface).
   `git grep -niE 'b[a]rten|m[o]ritz|kit[.]edu|[@]' -- . ':!test/test_*.py'` -> allowed hits only:
   git@github.com URLs, the noreply address (package.xml, setup.py) and this check line itself.
+  GATE before every commit (fails on any hit, so the commit only runs when clean; patterns written with [..] so
+  this line does not match itself; laptop name pattern is the full name, not just its first 4 letters, which also
+  match the public GitHub username):
+  `git add -A && ! git grep --cached -niE 'b[a]rten|m[o]ritz|kit[.]edu|p[r]ivaterelay|y[a]paq|z[a]za-laptop|192[.]168[.]|e[n]p2s0' && git commit ...`
 - Git identity (global): Azamat Katymgali <GitHub noreply address>, never the private email.
 - Tests: `python3 -m pytest src/throw_robot/test/test_throw_logic.py` (from ~/ros2_ws, sourced).
   `test_flake8`/`test_pep257` (ament style) fail on existing code (docstring/import style only) -> TODO cleanup.
