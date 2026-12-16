@@ -37,6 +37,8 @@ If `rosdep update` says there are no sources, rosdep was never set up on that ma
 
 Don't build with a conda environment active (`conda deactivate` first).
 
+**When to rebuild:** thanks to `--symlink-install`, the installed files are links to the files in `src/`. So editing an existing file (`.py`, `.yaml`, `.launch.py`) takes effect immediately. Rebuild (`colcon build --symlink-install --packages-select throw_robot`) only after adding, renaming or deleting a file, or after changing `setup.py` or `package.xml`.
+
 ## Run in simulation
 
 ```bash
@@ -75,7 +77,7 @@ If the robot driver is running, it adds some live checks. These only read; it ha
 - **Big turns:** it warns if any joint would turn more than 180°. That usually means a pose was recorded one full turn (360°) off.
 - **Actions and controllers:** it checks that the arm and gripper actions exist and that their controllers are active, i.e. that Play has been pressed on the pendant.
 
-Re-run it after every change to the YAML (after rebuilding). Don't run it while `throw_node` is running: both use the node name `throw_node`.
+Re-run it after every change to the YAML. Editing an existing YAML needs no rebuild (see Build). Don't run it while `throw_node` is running: both use the node name `throw_node`.
 
 ### How the node keeps the robot safe
 - **Checks before the robot moves.** The node calculates every planned move first. It does not start if a joint would go faster than `arm.max_joint_velocity`, if the swing would overshoot the windup or follow pose, or if shoulder_pan or wrist_2/3 would move during the swing.

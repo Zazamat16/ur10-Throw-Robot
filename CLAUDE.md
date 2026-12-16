@@ -87,8 +87,10 @@ Real robot (NUC): same commands with `throw_lab.yaml` (first check its poses + g
 `check_throw` (exit 0 READY / 1 NOT READY) = same checks as throw_node (same code) + read-only live checks:
 current arm position -> pick (speed, >180 deg turns), both actions found, their controllers active (Play pressed).
 Prints all poses and every move in degrees. Uses node name `throw_node` (same YAML section) -> don't run it while
-throw_node is running. After editing the YAML: rebuild, then check_throw again.
-Only rebuild after changing launch/config files, setup.py, package.xml or adding files:
+throw_node is running. After editing the YAML: just run check_throw again (no rebuild, see below).
+Rebuild ONLY after: adding/renaming/deleting a file (new YAML, launch file, .py), setup.py, package.xml.
+NOT after editing existing files (.py, .yaml, .launch.py): with --symlink-install, install/ -> build/ -> src/ are
+symlinks, so the installed file IS the source file (checked 2026-12-16 with readlink -f).
 `cd ~/ros2_ws && colcon build --symlink-install --packages-select throw_robot` (then `source install/setup.bash` in already-open terminals, or open new ones).
 Useful: `ros2 control list_controllers` (arm), `ros2 control list_controllers -c /gripper/controller_manager` (gripper).
 Gripper delay: `python3 ~/ros2_ws/src/throw_robot/tools/measure_gripper_latency.py -n 20` (sim running; arm doesn't move).
@@ -183,7 +185,7 @@ Before the first motion (when allowed):
   print('[' + ', '.join(f'{d[j]:.4f}' for j in J) + ']')"
   ```
 - poses.yaml (move_arm) also still has sim values -> don't use move_arm on the real robot either.
-- Rebuild, then `check_throw` with throw_lab.yaml until READY (read-only, allowed now).
+- `check_throw` with throw_lab.yaml until READY (read-only, allowed now; YAML edits need no rebuild).
   2026-12-16 with the placeholder poses: NOT READY, "wrist_2 turns 360 deg" + base 255 deg (as expected).
 - Press Play on the pendant -> check `ros2 control list_controllers`: scaled_joint_trajectory_controller active.
 - Start the gripper driver (how: open question for lab supervisor (IMI)).
@@ -206,7 +208,8 @@ Before the first motion (when allowed):
 - Measuring delays: don't send right after spin_once() returns -> it returns just after a message arrived, so the
   command is always sent at the same phase of the other node's cycle (we got std 0.1 ms = fake precision).
   The tool sleeps a random 0-100 ms without spinning right before sending.
-- `--symlink-install`: Python edits need no rebuild; new files / setup.py / package.xml changes do.
+- `--symlink-install`: edits to existing files (Python, YAML, launch) need no rebuild; new/renamed files,
+  setup.py and package.xml changes do (colcon must create new links / entry points).
 - package.xml deps use ROS package names (`parallel_gripper_controller`), not apt names.
 - New executable = new `.py` file in `throw_robot/throw_robot/` + entry in `setup.py` `console_scripts` + rebuild.
 - YAML floats need a dot: `timing.swing: 1` is an INTEGER and the node refuses it -> write `1.0`.
