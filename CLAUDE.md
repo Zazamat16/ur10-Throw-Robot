@@ -28,8 +28,8 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
                                   (args gripper_frequency_hz (default 10), start_at_lab_pose (default false))
     launch/lab.launch.py       <- REAL UR10e (ur_control + RViz) + REAL Hand-E (includes gripper.launch.py) in ONE
                                   launch; default = the tested 2-launch start (External Control + Play, generic
-                                  calibration); optional args kinematics_params_file, headless_mode, robot_ip,
-                                  gripper_frequency_hz
+                                  calibration); gripper starts gripper_delay (10 s) AFTER the arm; optional args
+                                  kinematics_params_file, headless_mode, robot_ip, gripper_frequency_hz, gripper_delay
     launch/gripper.launch.py   <- REAL Hand-E ONLY under /gripper (args robot_ip, gripper_frequency_hz); run NEXT TO
                                   the plain UR driver; lab.launch.py includes it
     config/sim_start_lab.yaml  <- mock start pose for start_at_lab_pose:=true (= real robot pose 2026-12-16)
@@ -205,7 +205,14 @@ ros2 run throw_robot throw_node  --ros-args --params-file ~/ros2_ws/src/throw_ro
 ```
 ONE-terminal alternative (supervisor's suggestion, 2026-12-16): `ros2 launch throw_robot lab.launch.py` (then Play)
 = the same T1 + T2 programs. Tested here (domain 79, fake IP): its /robot_description is IDENTICAL to the plain
-ur_control launch (headless_mode False, default_kinematics); gripper part starts socat. Not yet used on the robot.
+ur_control launch (headless_mode False, default_kinematics); gripper part starts socat.
+FIRST LAB TRY 2026-12-16 FAILED (nothing moved): gripper activated 2 s after start (before Play) -> Modbus write
+failed -> gripper CM died -> its spawner waited forever holding the PC-wide spawner lock -> UR spawner gave up
+("Failed to acquire lock") -> no joint_state_broadcaster / scaled_jtc -> throw_node "action server not found".
+Fixed (tested offline): gripper_delay 10 s, gripper spawner --controller-manager-timeout 15, gripper CM death ->
+pkill its socat, then shut down the whole launch. Open question: does Hand-E activation need Play first?
+If it fails again: Play faster or gripper_delay:=20, else use the 2-terminal start.
+SECOND LAB TRY 2026-12-16 with these fixes: WORKS on the real robot (user report) -> lab.launch.py = main way.
 
 ### First supervised real test (2026-12-16, lab supervisor present, slider ~33 %, no ball) -> everything worked
 - check_throw: TARGET REAL ROBOT, READY (after the discovery-wait fix below).
@@ -323,6 +330,13 @@ Before the first motion (when allowed):
 - Hand-E driver's OWN launch + UR driver = gripper action disappears (both use absolute /controller_manager and
   /robot_description; PushRosNamespace can't fix absolute names) -> use launch/gripper.launch.py (starts the same
   3 driver programs itself under /gripper, spawner pointed at /gripper/controller_manager).
+- Spawners share ONE lock file per PC (~/.ros/locks/ros2-control-controller-spawner.lock) and by default
+  (--controller-manager-timeout 0) wait FOREVER for their controller manager while holding it -> a spawner whose
+  CM died blocks every other spawner (UR's "Failed to acquire lock in 20 seconds", 5 tries, then exit 1).
+  gripper.launch.py therefore passes --controller-manager-timeout 15.
+- A crashed (exit -6) gripper ros2_control_node leaves its socat ORPHANED (parent = systemd), still connected to
+  <robot_ip>:54321. gripper.launch.py pkills it (SIGTERM -> socat removes /tmp/ttyUR) BEFORE emitting Shutdown
+  (Shutdown right away SIGINTs pkill before it runs: seen in the test). By hand: pkill -f "socat pty,link=/tmp/ttyUR"
 - check_throw said "gripper action not found" while it existed: it waited only ~1.5 s for discovery (fresh process,
   second controller manager discovered later). Fix 2026-12-16: poll up to 10 s for both actions.
 - Speed-check failure with a joint turning > 180 deg: the pose is probably one turn (2*pi) off. Never "fix" it with
@@ -350,7 +364,7 @@ Before the first motion (when allowed):
 - [x] Connected laptop to the UR10e + UR driver running (2026-12-16, no motion; see "Real robot status")
 - [x] check_throw: validate configs without motion (2026-12-16)
 - [x] launch/lab.launch.py: real UR + real Hand-E in one launch (2026-12-16, tested with fake IP; default External
-      Control like the tested 2-launch start; try it on the robot next time)
+      Control like the tested 2-launch start; works on the robot since the gripper_delay fix, 2026-12-16)
 - [ ] Extract the robot calibration (ur_calibration) -> kinematics_params_file
 - [x] First real test with throw_lab.yaml (2026-12-16, supervised, ~33 % speed, no ball): full cycle OK,
       real gripper activated + measured (open ~250 ms at 10 Hz)

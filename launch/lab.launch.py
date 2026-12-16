@@ -23,7 +23,7 @@ Gripper part (launch/gripper.launch.py, included): Hand-E driver under /gripper 
   may move. Fingers empty, hands away.
 """
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
@@ -43,6 +43,9 @@ def generate_launch_description():
         DeclareLaunchArgument('headless_mode', default_value='false',
                               description='false: ExternalControl.urp + Play on the pendant (tested); '
                                           'true: no program, pendant in Remote Control mode'),
+        DeclareLaunchArgument('gripper_delay', default_value='10.0',
+                              description='Seconds before the gripper part starts (arm first, like the tested '
+                                          '2-terminal start; arm controllers are loaded by then)'),
         DeclareLaunchArgument('gripper_frequency_hz', default_value='10',
                               description='Hand-E driver frequency_hz (Modbus polling) and controller update_rate'),
     ]
@@ -63,11 +66,13 @@ def generate_launch_description():
         }.items(),
     )
 
-    # Gripper: the same file you can start on its own next to a plain UR driver
-    gripper = IncludeLaunchDescription(
+    # Gripper: the same file you can start on its own next to a plain UR driver. Started gripper_delay s AFTER
+    # the arm: on 2026-12-16 both together -> gripper activation failed 2 s after start (before Play) and the
+    # dead gripper's spawner blocked the arm's spawner (shared lock file) -> no arm controllers at all.
+    gripper = TimerAction(period=LaunchConfiguration('gripper_delay'), actions=[IncludeLaunchDescription(
         PythonLaunchDescriptionSource(PathJoinSubstitution(
             [FindPackageShare('throw_robot'), 'launch', 'gripper.launch.py'])),
         launch_arguments={'robot_ip': robot_ip, 'gripper_frequency_hz': gripper_hz}.items(),
-    )
+    )])
 
     return LaunchDescription(args + [ur, gripper])

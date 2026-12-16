@@ -11,9 +11,20 @@ action disappears. Here the gripper gets /gripper/controller_manager, /gripper/r
 The Hand-E hardware plugin itself forks `socat pty,link=/tmp/ttyUR,... tcp:<robot_ip>:54321` (on_init);
 the namespace does not affect it. The UR driver must NOT use use_tool_communication:=true (second socat on the
 same /tmp/ttyUR). WARNING: on activation the plugin sends the Robotiq activation sequence -> fingers may move.
+
+If the activation fails, the gripper ros2_control_node dies (exit -6). Then this launch shuts down COMPLETELY
+(in lab.launch.py: the arm driver too) with a clear message, instead of running on half-broken.
+A crashed ros2_control_node leaves its socat child running (orphan, still connected to <robot_ip>:54321) ->
+the handler also stops that socat (SIGTERM: socat removes /tmp/ttyUR itself), so the next start is clean.
+The spawner gives up after 15 s: by default it waits forever for its controller manager while holding a lock
+file shared by ALL spawners on this PC (~/.ros/locks/ros2-control-controller-spawner.lock) -> a dead gripper
+blocked the UR driver's spawner, the arm controllers were never loaded (seen 2026-12-16).
 """
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction
+from launch.actions import (DeclareLaunchArgument, EmitEvent, ExecuteProcess, GroupAction, LogInfo,
+                            RegisterEventHandler)
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
 from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node, PushRosNamespace
 from launch_ros.descriptions import ParameterValue
@@ -48,15 +59,16 @@ def generate_launch_description():
                               'bringup', 'config', 'hande_controller.yaml']),
         allow_substs=True,
     )
+    control_node = Node(
+        package='controller_manager', executable='ros2_control_node',
+        # second entry overrides update_rate: 10 from the driver's hande_controller.yaml
+        parameters=[gripper_controllers, {'update_rate': ParameterValue(gripper_hz, value_type=int)}],
+        remappings=[('~/robot_description', 'robot_description')],  # -> /gripper/robot_description
+        output='both',
+    )
     gripper = GroupAction([
         PushRosNamespace('gripper'),
-        Node(
-            package='controller_manager', executable='ros2_control_node',
-            # second entry overrides update_rate: 10 from the driver's hande_controller.yaml
-            parameters=[gripper_controllers, {'update_rate': ParameterValue(gripper_hz, value_type=int)}],
-            remappings=[('~/robot_description', 'robot_description')],  # -> /gripper/robot_description
-            output='both',
-        ),
+        control_node,
         Node(
             package='robot_state_publisher', executable='robot_state_publisher',
             parameters=[{'robot_description': ParameterValue(gripper_description, value_type=str)}],
@@ -65,8 +77,24 @@ def generate_launch_description():
         Node(
             package='controller_manager', executable='spawner',
             arguments=['joint_state_broadcaster', 'gripper_action_controller',
-                       '--controller-manager', '/gripper/controller_manager'],
+                       '--controller-manager', '/gripper/controller_manager',
+                       '--controller-manager-timeout', '15'],   # never wait forever holding the spawner lock
         ),
     ])
+    # only one /tmp/ttyUR can exist per PC, so this pattern matches only the gripper's socat
+    stop_socat = ExecuteProcess(cmd=['pkill', '-TERM', '-f', 'socat pty,link=/tmp/ttyUR'], output='log')
+    stop_if_gripper_dies = RegisterEventHandler(OnProcessExit(
+        target_action=control_node,
+        on_exit=[
+            LogInfo(msg='GRIPPER DRIVER STOPPED (activation failed? check the errors above, the pendant Tool I/O '
+                        'settings and that the robot is ON) -> shutting down the whole launch, start it again'),
+            stop_socat,
+            # shut down only AFTER pkill finished (a Shutdown right away would SIGINT pkill before it runs)
+            RegisterEventHandler(OnProcessExit(
+                target_action=stop_socat,
+                on_exit=[EmitEvent(event=Shutdown(reason='gripper ros2_control_node exited'))],
+            )),
+        ],
+    ))
 
-    return LaunchDescription(args + [gripper])
+    return LaunchDescription(args + [gripper, stop_if_gripper_dies])

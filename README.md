@@ -80,7 +80,7 @@ Go through the [pendant checklist](#pendant-checklist) first. If your lab uses a
 ```bash
 ros2 launch throw_robot lab.launch.py      # terminal 1: arm + gripper + RViz, then press Play on the pendant
 ```
-By default this starts exactly the same programs as Option B, in one terminal. The arm description is identical to the plain UR launch (checked). Arm and gripper logs are mixed, so look for `Hand-E successfully activated`. If the gripper fails to activate, restart the whole launch.
+By default this starts exactly the same programs as Option B, in one terminal. The arm description is identical to the plain UR launch (checked). The gripper starts 10 s after the arm (`gripper_delay`), the same order as Option B; press Play within that time. Arm and gripper logs are mixed, so look for `Hand-E successfully activated`. If the gripper fails to activate, the whole launch stops with `GRIPPER DRIVER STOPPED`: check the pendant and start it again. If it fails again, try `gripper_delay:=20` or use Option B.
 
 **Option B (two launches, used for the first real test):** start the plain UR driver (External Control program on the pendant, then Play), and the gripper next to it:
 ```bash
