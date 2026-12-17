@@ -212,8 +212,9 @@ def test_real_or_unknown_robot_refused_unless_allowed():
     assert robot_refusal('real', ['x'], allowed=True) is None
 
 
-# ---------------------------------------------------------------- candle stop (poses.candle) in the real configs
+# ---------------------------------------------------------------- flip stop + cell limits in the real configs
 CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config')
+OLD_CANDLE = [4.45, -1.5708, 0.0, -2.7828, 4.71, 3.0892]   # the vertical candle (2026-12-17, replaced)
 
 
 def load_config(name, *overrides):
@@ -225,38 +226,67 @@ def load_config(name, *overrides):
     rclpy.init(args=args, context=context)
     try:
         node = ThrowConfig('throw_node', context=context)
-        out = {'candle': node.candle, 'legs': {r: [(w, n, t) for w, _, n, t in node.transfer_legs(r)]
-                                               for r in ('to_windup', 'to_pick')},
-               'poses': node.poses, 'peak': node.swing_peak, 'notes': node.notes, 'timing': node.timing}
+        out = {'flip': node.flip, 'legs': {r: [(w, n, t) for w, _, n, t in node.transfer_legs(r)]
+                                           for r in ('to_windup', 'to_pick')},
+               'poses': node.poses, 'peak': node.swing_peak, 'notes': node.notes, 'timing': node.timing,
+               'heights': dict(node.move_heights), 'max_height': node.max_height}
         node.destroy_node()
         return out
     finally:
         rclpy.shutdown(context=context)
 
 
-def test_lab_config_without_candle_unchanged():
+def test_lab_config_without_flip_unchanged():
     c = load_config('throw_lab.yaml')
-    assert not c['candle']
+    assert not c['flip']
     assert c['legs']['to_windup'] == [('pick -> windup', 'windup', 3.0)]
     assert c['legs']['to_pick'] == [('follow -> pick', 'pick', 4.0)]
+    # cell limits: checked for every move; the gentle lab toss stays far below the 1.55 m limit
+    assert set(c['heights']) == {'pick -> windup', 'windup -> release (swing)', 'release -> follow', 'follow -> pick'}
+    assert max(e['high'] for e in c['heights'].values()) == pytest.approx(1.376, abs=0.01)
 
 
-@pytest.mark.parametrize('name,limit', [('throw_lab_fast.yaml', 1.9), ('throw_lab_candle_slow.yaml', 1.0)])
-def test_candle_configs_route_through_the_candle(name, limit):
+@pytest.mark.parametrize('name,limit', [('throw_lab_fast.yaml', 1.9), ('throw_lab_flip_slow.yaml', 1.0)])
+def test_flip_configs_route_through_the_flip_and_stay_under_the_ceiling(name, limit):
     c = load_config(name)
-    assert c['candle'] and c['peak'] <= limit
-    assert [w for w, _, _ in c['legs']['to_windup']] == ['pick -> candle', 'candle -> windup']
-    assert [w for w, _, _ in c['legs']['to_pick']] == ['follow -> candle', 'candle -> pick']
-    assert c['poses']['candle'][2] == 0.0                              # elbow stretched: straight up
+    assert c['flip'] and c['peak'] <= limit
+    assert [w for w, _, _ in c['legs']['to_windup']] == ['pick -> flip', 'flip -> windup']
+    assert [w for w, _, _ in c['legs']['to_pick']] == ['follow -> flip', 'flip -> pick']
+    assert c['poses']['flip'][2] == 0.0                                # elbow stretched: changes sign here
     assert not any('turns' in n for n in c['notes'])                   # no leg turns a joint > 180 deg
+    assert len(c['heights']) == 6
+    assert all(e['high'] <= c['max_height'] == 1.55 for e in c['heights'].values())
+    assert 0.0 < max(e['res'] for e in c['heights'].values()) < 0.01  # sampling resolution < 1 cm
 
 
-def test_slow_candle_config_has_the_same_poses_as_the_fast_one():
-    fast, slow = load_config('throw_lab_fast.yaml'), load_config('throw_lab_candle_slow.yaml')
+def test_slow_flip_config_has_the_same_poses_as_the_fast_one():
+    fast, slow = load_config('throw_lab_fast.yaml'), load_config('throw_lab_flip_slow.yaml')
     assert fast['poses'] == slow['poses']
     assert slow['timing']['swing'] > fast['timing']['swing'] and slow['peak'] < fast['peak']
 
 
-def test_candle_config_without_leg_timing_is_refused():
-    with pytest.raises(Abort, match='candle_to_windup'):
-        load_config('throw_lab_fast.yaml', 'timing.candle_to_windup:=-1.0')
+def test_flip_config_without_leg_timing_is_refused():
+    with pytest.raises(Abort, match='flip_to_windup'):
+        load_config('throw_lab_fast.yaml', 'timing.flip_to_windup:=-1.0')
+
+
+def test_old_candle_config_is_refused():
+    # A file with poses.candle must not be silently ignored (that would flip the elbow next to the table)
+    with pytest.raises(Abort, match='renamed to poses.flip'):
+        load_config('throw_lab.yaml', 'poses.candle:=' + str(OLD_CANDLE))
+
+
+def test_ceiling_refuses_the_old_vertical_candle():
+    # The vertical candle as flip pose: the ball reached 1.69 m > 1.55 m (ceiling 1.75 m - 0.20 m margin)
+    timing = [f'timing.{n}:=3.5' for n in ('to_flip', 'flip_to_windup', 'follow_to_flip', 'flip_to_pick')]
+    with pytest.raises(Abort, match=r'pick -> flip: highest point 1\.6\d\d m \(ball'):
+        load_config('throw_lab.yaml', 'poses.flip:=' + str(OLD_CANDLE), *timing)
+
+
+def test_ceiling_and_pan_range_refuse_a_config():
+    with pytest.raises(Abort, match='highest point 1.376 m'):              # lab toss under a 1.30 m limit
+        load_config('throw_lab.yaml', 'safety.max_height:=1.30')
+    with pytest.raises(Abort, match='shoulder_pan 4.4500 rad .* outside the allowed pan range'):
+        load_config('throw_lab.yaml', 'safety.pan_range:=[5.0, 6.0]')
+    with pytest.raises(Abort, match='safety.pan_range must be'):
+        load_config('throw_lab.yaml', 'safety.pan_range:=[5.0, 4.0]')

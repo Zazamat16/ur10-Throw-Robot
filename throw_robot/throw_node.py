@@ -6,6 +6,8 @@ Everything configurable comes from ROS parameters (see config/throw_sim.yaml, co
 Cycle:  open -> wait -> close (grasp check) -> windup -> swing (release mid-swing) -> back to pick
 Release trigger (release.trigger): 'joint_states' (default, ~500 Hz + one-shot timer at the predicted
 crossing) or 'feedback' (old: FollowJointTrajectory feedback, 20 Hz).
+Cell limits (safety.*): every point of arm + Hand-E + ball stays below safety.max_height along EVERY move
+(interpolated, arm_geometry.py), shoulder_pan stays inside safety.pan_range; checked before anything moves.
 Any rejected goal / failed action raises Abort: the node stops and leaves the robot where it is.
 """
 import math
@@ -30,6 +32,8 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
+from throw_robot.arm_geometry import (ArmGeometry, hermite_samples, LABEL, line_samples, pan_problem)
+
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
           'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
 SWING_JOINTS = ['shoulder_lift_joint', 'elbow_joint', 'wrist_1_joint']  # only these may move in the swing
@@ -37,10 +41,10 @@ TRIGGER_JOINT = 'shoulder_lift_joint'   # its position decides when the gripper 
 TRIGGERS = ('joint_states', 'feedback')
 POSE_NAMES = ['pick', 'windup', 'release', 'follow']
 TIMINGS = ['to_pick', 'pick_wait', 'to_windup', 'windup_hold', 'swing', 'follow']
-# Optional candle stop (poses.candle): the transfers go pick -> candle -> windup and follow -> candle -> pick
-# (e.g. to flip the elbow high above the table, see tools/design_throw.py section 10). These timings then replace
+# Optional flip stop (poses.flip): the transfers go pick -> flip -> windup and follow -> flip -> pick (the elbow
+# changes sign there, away from the table, see tools/design_throw.py section 10). These timings then replace
 # to_windup; to_pick is still used for the very first move from wherever the arm stands to pick.
-CANDLE_TIMINGS = ['to_candle', 'candle_to_windup', 'follow_to_candle', 'candle_to_pick']
+FLIP_TIMINGS = ['to_flip', 'flip_to_windup', 'follow_to_flip', 'flip_to_pick']
 ZERO = [0.0] * len(JOINTS)
 RESPONSE_TIMEOUT = 5.0   # s, max wait for any action server to accept/reject a goal
 STATUS = {GoalStatus.STATUS_SUCCEEDED: 'SUCCEEDED', GoalStatus.STATUS_ABORTED: 'ABORTED',
@@ -292,11 +296,11 @@ class ThrowConfig(Node):
         route 'to_windup' starts at pick, 'to_pick' at follow (the swing's end)."""
         p, t = self.poses, self.timing
         if route == 'to_windup':
-            legs = ([('candle', t['to_candle']), ('windup', t['candle_to_windup'])] if self.candle
+            legs = ([('flip', t['to_flip']), ('windup', t['flip_to_windup'])] if self.flip
                     else [('windup', t['to_windup'])])
             start = 'pick'
         else:
-            legs = ([('candle', t['follow_to_candle']), ('pick', t['candle_to_pick'])] if self.candle
+            legs = ([('flip', t['follow_to_flip']), ('pick', t['flip_to_pick'])] if self.flip
                     else [('pick', t['to_pick'])])
             start = 'follow'
         out = []
@@ -323,13 +327,20 @@ class ThrowConfig(Node):
         self.gripper_timeout = self.param('gripper.timeout', 5.0)
         self.trigger_mode = self.param('release.trigger', 'joint_states')
         self.poses = {n: list(self.param(f'poses.{n}', need_list)) for n in POSE_NAMES}
-        candle = self.optional_param('poses.candle', need_list)
-        self.candle = candle is not None
-        if self.candle:
-            self.poses['candle'] = list(candle)
-        names = [n for n in TIMINGS if not (self.candle and n == 'to_windup')]
-        names += CANDLE_TIMINGS if self.candle else []
+        if self.optional_param('poses.candle', need_list) is not None:
+            raise Abort('poses.candle was renamed to poses.flip (and timing.*candle* to *flip*): the vertical '
+                        'candle breaks the ceiling limit. Use a current config (tools/design_throw.py)')
+        flip = self.optional_param('poses.flip', need_list)
+        self.flip = flip is not None
+        if self.flip:
+            self.poses['flip'] = list(flip)
+        names = [n for n in TIMINGS if not (self.flip and n == 'to_windup')]
+        names += FLIP_TIMINGS if self.flip else []
         self.timing = {n: self.param(f'timing.{n}', need_float) for n in names}
+        # Cell limits (no defaults: they describe the real cell, see config/throw_lab.yaml)
+        self.max_height = self.param('safety.max_height', need_float)
+        self.pan_range = list(self.param('safety.pan_range', need_list))
+        self.ball_radius = self.param('safety.ball_radius', 0.025)
         # Release velocity per joint (rad/s). Joints not in SWING_JOINTS are always 0.
         self.release_vel = list(ZERO)
         for joint in SWING_JOINTS:
@@ -350,8 +361,39 @@ class ThrowConfig(Node):
                         f'{self.max_vel} -> {hint}')
         return peak
 
+    def path_problems(self, samples, what):
+        """Highest point of arm + Hand-E + ball along the sampled motion (+ sampling resolution) must stay below
+        safety.max_height; shoulder_pan inside safety.pan_range at both ends (it changes monotonically in
+        between). Returns (extremes, [problems])."""
+        e = self.geometry.extremes(samples)
+        problems = []
+        if e['high'] > self.max_height:
+            problems.append(f"{what}: highest point {e['high']:.3f} m ({LABEL[e['high_part']]}, "
+                            f"{e['high_at']:.0%} of the move) > safety.max_height {self.max_height} m "
+                            f"(ceiling minus margin): change the poses, not the timing")
+        for q, end in ((samples[0], 'start'), (samples[-1], 'end')):
+            problem = pan_problem(q, self.pan_range, f'{what} ({end})')
+            if problem:
+                problems.append(problem + ' -> move the arm / fix the pose (safety.pan_range = cell layout)')
+        return e, problems
+
+    def check_path(self, samples, what):
+        e, problems = self.path_problems(samples, what)
+        if problems:
+            raise Abort('\n  '.join(problems))
+        return e
+
+    def swing_samples(self):
+        w, r, f = (self.poses[n] for n in ('windup', 'release', 'follow'))
+        return (hermite_samples(w, ZERO, r, self.release_vel, self.timing['swing']),
+                hermite_samples(r, self.release_vel, f, ZERO, self.timing['follow']))
+
     def check_config(self):
         errors, notes = [], []
+        if self.max_height <= 0.0:
+            errors.append(f'safety.max_height must be > 0 (is {self.max_height})')
+        if len(self.pan_range) != 2 or self.pan_range[0] >= self.pan_range[1]:
+            errors.append(f'safety.pan_range must be [min, max] with min < max (is {self.pan_range})')
         for name, q in self.poses.items():
             if len(q) != len(JOINTS):
                 errors.append(f'poses.{name} needs {len(JOINTS)} values, has {len(q)}')
@@ -421,14 +463,34 @@ class ThrowConfig(Node):
         for note in notes:
             self.log.warn(note)
 
-        # Rest-to-rest moves whose start pose we already know (each leg stops: candle too)
+        # Rest-to-rest moves whose start pose we already know (each leg stops: flip too)
         for what, a, name, duration in legs:
             self.check_move_speed(a, self.poses[name], duration, what)
+        # Ceiling + pan range along every move of the cycle (interpolated, every point of the housings)
+        self.geometry = ArmGeometry(self.ball_radius)
+        swing, follow = self.swing_samples()
+        moves = (self.transfer_legs('to_windup')
+                 + [('windup -> release (swing)', None, None, None), ('release -> follow', None, None, None)]
+                 + self.transfer_legs('to_pick'))
+        self.move_heights, problems = [], []
+        for what, a, name, _ in moves:
+            samples = (swing if what.startswith('windup') else follow if what.startswith('release')
+                       else line_samples(a, self.poses[name]))
+            e, p = self.path_problems(samples, what)
+            self.move_heights.append((what, e))
+            problems += p
+        if problems:
+            table = '\n  '.join(f"{what:26s} highest {e['high']:.3f} m ({LABEL[e['high_part']]})"
+                                 for what, e in self.move_heights)
+            raise Abort('cell limits broken:\n  ' + '\n  '.join(problems)
+                        + f'\nHighest point per move (limit {self.max_height} m):\n  ' + table)
+        top = max(self.move_heights, key=lambda m: m[1]['high'])
         self.log.info(
             f'Config OK: {self.cycles} cycle(s), swing {t_swing:.2f} s + follow {t_follow:.2f} s, '
             f'peak swing speed {self.swing_peak:.2f} rad/s (limit {self.max_vel}), '
             f'release trigger ({self.trigger_mode}) {TRIGGER_JOINT} = {self.trigger:+.4f} rad '
-            f'(release pose {r[i]:+.4f}, latency {self.latency} s)')
+            f'(release pose {r[i]:+.4f}, latency {self.latency} s); highest point {top[1]["high"]:.3f} m '
+            f'({LABEL[top[1]["high_part"]]}, {top[0]}) <= safety.max_height {self.max_height} m')
 
 
 class ThrowNode(ThrowConfig):
@@ -580,16 +642,18 @@ class ThrowNode(ThrowConfig):
         target = self.poses[name]
         start = self.current_arm_positions()
         peak = self.check_move_speed(start, target, duration, f'move to {name}')
+        self.check_path(line_samples(start, target), f'move to {name}')
         self.log.info(f'Arm -> {name} ({duration:.1f} s, peak {peak:.2f} rad/s)')
         self.run_arm([point(target, ZERO, duration)], f'move to {name}')
 
     def move_route(self, route):
-        """Transfer to windup or back to pick, through the candle if poses.candle is set: ONE trajectory whose
-        points all have zero velocity -> the arm stops briefly at the candle (each leg rest-to-rest)."""
+        """Transfer to windup or back to pick, through the flip pose if poses.flip is set: ONE trajectory whose
+        points all have zero velocity -> the arm stops briefly at the flip pose (each leg rest-to-rest)."""
         prev, t, points, parts = self.current_arm_positions(), 0.0, [], []
         for _, _, name, duration in self.transfer_legs(route):
             target = self.poses[name]
             peak = self.check_move_speed(prev, target, duration, f'move to {name}')
+            self.check_path(line_samples(prev, target), f'move to {name}')
             t += duration
             points.append(point(target, ZERO, t))
             parts.append(f'{name} ({duration:.1f} s, peak {peak:.2f} rad/s)')

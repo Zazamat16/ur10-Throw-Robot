@@ -174,25 +174,26 @@ def check_params(ctx, d, p, vmax_node):
     assert p['arm']['max_joint_velocity'] == vmax_node
     assert max(abs(v) for v in p['swing']['release_velocity'].values()) <= vmax_node
     assert p['gripper']['latency'] == ctx['latency']
-    for name in ('candle', 'windup', 'release', 'follow'):            # fixed joints EXACTLY the pick's
+    for name in ('flip', 'windup', 'release', 'follow'):              # fixed joints EXACTLY the pick's
         if name in p['poses']:
-            for k in (0, 4, 5):
+            for k in ((4, 5) if name == 'flip' else (0, 4, 5)):        # the flip turns the pan on purpose
                 assert p['poses'][name][k] == p['poses']['pick'][k]
+    assert p['safety'] == ctx['reference_file']['throw_node']['ros__parameters']['safety']   # cell limits kept
 
 
-def test_params_file_candle_is_a_complete_throw_node_config():
+def test_params_file_flip_is_a_complete_throw_node_config():
     ctx, cfg = context(**{'release.angle_deg': 20.0})
-    assert ctx['strategy'] == 'candle'                                  # chosen 2026-12-17
+    assert ctx['strategy'] == 'flip'                                    # chosen 2026-12-17
     d = dt.search(ctx, narrow(cfg))[0][0]
     params = yaml.safe_load(yaml.dump(dt.params_file(ctx, d), Dumper=dt._ParamsDumper))
     p = params['throw_node']['ros__parameters']
     check_params(ctx, d, p, ctx['limits']['node_max_joint_velocity'])
     assert p['poses']['pick'] == pytest.approx(PICK)                    # the real-tested pick, unchanged
     assert p['poses']['pick'][dt.ELBOW] > 0 > p['poses']['release'][dt.ELBOW]
-    assert p['poses']['candle'][1:3] == pytest.approx([-1.5708, 0.0])
+    assert p['poses']['flip'][dt.ELBOW] == 0.0                          # stretched arm: the elbow changes sign
     assert 'to_windup' not in p['timing']
-    legs = [('pick', 'candle', 'to_candle'), ('candle', 'windup', 'candle_to_windup'),
-            ('follow', 'candle', 'follow_to_candle'), ('candle', 'pick', 'candle_to_pick')]
+    legs = [('pick', 'flip', 'to_flip'), ('flip', 'windup', 'flip_to_windup'),
+            ('follow', 'flip', 'follow_to_flip'), ('flip', 'pick', 'flip_to_pick')]
     vmax = ctx['reference']['arm']['max_joint_velocity']                # transfers timed for throw_lab's 1.0
     for a, b, t in legs:
         assert 1.5 * np.max(np.abs(np.subtract(p['poses'][b], p['poses'][a]))) / p['timing'][t] <= vmax + 1e-9
@@ -203,7 +204,7 @@ def test_params_file_stand():
     d = dt.search(ctx, narrow(cfg))[0][0]
     p = yaml.safe_load(yaml.dump(dt.params_file(ctx, d), Dumper=dt._ParamsDumper))['throw_node']['ros__parameters']
     check_params(ctx, d, p, 1.9)
-    assert 'candle' not in p['poses'] and 'to_windup' in p['timing']
+    assert 'flip' not in p['poses'] and 'to_windup' in p['timing']
     assert p['poses']['pick'][dt.ELBOW] < 0 and p['poses']['release'][dt.ELBOW] < 0     # no elbow flip
 
 
@@ -287,32 +288,45 @@ def test_closed_form_ik_matches_forward_kinematics_with_calibration_file():
     assert dt.planar_ik(arm, plane, PICK, plane.sz(arm.tcp(PICK)), 'positive') == pytest.approx(PICK, abs=1e-9)
 
 
-def test_candle_strategy_keeps_the_pick_and_flips_through_the_candle():
-    ctx, cfg = context(**{'pick.strategy': 'candle', 'release.angle_deg': 20.0})
-    assert ctx['strategy'] == 'candle' and not ctx['pick_changed']      # elbow-up pick on the table kept
+def test_flip_strategy_keeps_the_pick_and_flips_low_under_the_ceiling():
+    ctx, cfg = context(**{'release.angle_deg': 20.0})
+    assert ctx['strategy'] == 'flip' and not ctx['pick_changed']        # elbow-up pick on the table kept
     d = dt.search(ctx, narrow(cfg))[0][0]
     assert d['release'][dt.ELBOW] < 0 < ctx['q_ref'][dt.ELBOW]          # flips every cycle ...
-    assert d['candle'][1] == pytest.approx(-math.pi / 2, abs=1e-4) and d['candle'][2] == 0.0   # ... through the candle
+    flip = d['flip']
+    assert flip[dt.ELBOW] == 0.0                                        # ... at a stretched arm,
+    assert flip[0] == pytest.approx(ctx['flip_spec']['pan_range'][0])   # turned into the free space (least turn)
     names = [leg[0] for leg in d['legs']]
-    assert names == ['pick -> candle', 'candle -> windup', 'follow -> candle', 'candle -> pick']
+    assert names == ['pick -> flip', 'flip -> windup', 'follow -> flip', 'flip -> pick']
     assert d['to_windup'] == pytest.approx(d['legs'][0][3] + d['legs'][1][3])
     vmax = ctx['reference']['arm']['max_joint_velocity']
     for _, a, b, t in d['legs']:
         assert 1.5 * np.max(np.abs(b - a)) / t <= vmax + 1e-9                # every leg slow enough
-        assert dt.path_problem(ctx, a, b, no_height=('tcp',)) is None
+    g = ctx['geometry']
+    assert g.lowest(flip[None])[0][0] >= ctx['flip_spec']['min_clearance']  # forearm .. ball >= 0.25 m up
+    for name, S in dt.cycle_moves(ctx, d):                               # every move, interpolated, every point
+        assert g.extremes(S)['high'] <= ctx['max_height'] == 1.55, name
 
 
-def test_candle_vs_stand_clearance_and_cycle_time():
-    # Documented comparison (2026-12-17, 20 deg): the candle keeps the arm far higher above the table but
-    # costs cycle time and swept area
+def test_the_vertical_candle_breaks_the_ceiling():
+    ctx, _ = context(**{'release.angle_deg': 20.0})
+    candle = np.array([4.45, -1.5708, 0.0, -2.7828, 4.71, 3.0892])
+    why = dt.ceiling_problem(ctx, 'pick -> candle', dt.line_samples(ctx['q_ref'], candle))
+    assert why is not None and 'ball' in why                            # hand pointing up: ball at 1.69 m
+
+
+def test_flip_vs_stand_clearance_height_and_cycle_time():
+    # Documented comparison (2026-12-17, 20 deg, ceiling limit 1.55 m): the flip keeps the arm higher above the
+    # table but comes closer to the ceiling and costs cycle time and floor area
     m = {}
-    for strategy in ('stand', 'candle'):
+    for strategy in ('stand', 'flip'):
         ctx, cfg = context(**{'pick.strategy': strategy, 'release.angle_deg': 20.0})
         d = dt.search(ctx, narrow(cfg))[0][0]
         m[strategy] = dt.cycle_metrics(ctx, d)
-    assert m['candle']['low'][0] > m['stand']['low'][0] + 0.1
-    assert m['candle']['cycle'] > m['stand']['cycle']
-    assert m['candle']['area'] > m['stand']['area']
+    assert m['flip']['low'][1]['low'] > m['stand']['low'][1]['low'] + 0.1
+    assert m['stand']['high'][1]['high'] < m['flip']['high'][1]['high'] <= 1.55
+    assert m['flip']['cycle'] > m['stand']['cycle']
+    assert m['flip']['area'] > m['stand']['area']
     for strategy in m:
         assert all(v <= 1.0 + 1e-9 for _, _, v, _, _ in m[strategy]['legs'])
 
@@ -372,7 +386,7 @@ def test_flatter_release_is_less_sensitive_to_gripper_jitter():
     # Documented result (2026-12-17): for the 1.5 m target the landing spread for +-50 ms grows with the
     # release angle (speed term g sin(alpha) + arm acceleration, see section 7)
     spreads = []
-    for ang in (20.0, 25.0):                 # candle: 30+ deg infeasible (joint speeds)
+    for ang in (20.0, 25.0):                 # flip: 30+ deg infeasible (joint speeds)
         ctx, cfg = context(**{'release.angle_deg': ang})
         d = dt.search(ctx, narrow(cfg))[0][0]
         spreads.append(dt.spread(ctx, d, 0.05))

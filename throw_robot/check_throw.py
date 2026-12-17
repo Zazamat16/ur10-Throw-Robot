@@ -17,6 +17,7 @@ from controller_manager_msgs.srv import ListControllers
 from rclpy.action import get_action_names_and_types
 from rclpy.wait_for_message import wait_for_message
 from sensor_msgs.msg import JointState
+from throw_robot.arm_geometry import LABEL, line_samples
 from throw_robot.throw_node import Abort, big_turns, detect_robot, JOINTS, robot_refusal, ThrowConfig
 
 
@@ -61,11 +62,11 @@ def main():
     # ---- summary of what throw_node would do
     p, t = node.poses, node.timing
     print('\nPoses [pan, lift, elbow, wrist_1, wrist_2, wrist_3] (rad):')
-    for name in ('pick', 'candle', 'windup', 'release', 'follow'):
+    for name in ('pick', 'flip', 'windup', 'release', 'follow'):
         if name in p:
             print(f'  {name:8s} [' + ', '.join(f'{x:+.4f}' for x in p[name]) + ']')
     print('\nMoves (joint changes; only joints that move)'
-          + (': transfers stop at the candle pose' if node.candle else '') + ':')
+          + (': transfers stop at the flip pose' if node.flip else '') + ':')
     moves = ([(what, a, p[name], dur) for what, a, name, dur in node.transfer_legs('to_windup')]
              + [('windup -> release (swing)', p['windup'], p['release'], t['swing']),
                 ('release -> follow', p['release'], p['follow'], t['follow'])]
@@ -74,6 +75,12 @@ def main():
         changes = ', '.join(f'{j.replace("_joint", "")} {deg(y - x)}'
                             for x, y, j in zip(a, b, JOINTS) if abs(y - x) > 1e-6)
         print(f'  {what:26s} {dur:4.1f} s: {changes or "no motion"}')
+    print(f'\nCell limits: every point of arm + Hand-E + ball (r {node.ball_radius} m) below safety.max_height '
+          f'{node.max_height} m along each move (interpolated); shoulder_pan in [{node.pan_range[0]:.4f}, '
+          f'{node.pan_range[1]:.4f}] rad:')
+    for what, e in node.move_heights:
+        print(f"  {what:26s} highest {e['high']:.3f} m ({LABEL[e['high_part']]:13s} {e['high_at']:4.0%})   "
+              f"lowest forearm..ball {e['low']:+.3f} m ({LABEL[e['low_part']]})")
     print(f'\nSwing peak speed {node.swing_peak:.2f} rad/s (limit arm.max_joint_velocity {node.max_vel}), '
           f'release trigger: {node.trigger_mode}, gripper.latency {node.latency} s, cycles {node.cycles}')
 
@@ -101,7 +108,9 @@ def main():
         print('  current  [' + ', '.join(f'{x:+.4f}' for x in current) + ']')
         try:
             peak = node.check_move_speed(current, p['pick'], t['to_pick'], 'first move: current -> pick')
-            print(f'  first move current -> pick: {t["to_pick"]:.1f} s, peak {peak:.2f} rad/s  OK')
+            e = node.check_path(line_samples(current, p['pick']), 'first move: current -> pick')
+            print(f'  first move current -> pick: {t["to_pick"]:.1f} s, peak {peak:.2f} rad/s, highest point '
+                  f"{e['high']:.3f} m ({LABEL[e['high_part']]})  OK")
         except Abort as e:
             problems.append(str(e))
         for joint, d in big_turns(current, p['pick']):

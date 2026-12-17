@@ -9,7 +9,11 @@ Given a target (horizontal distance from the robot base axis + height) and a rel
   4. windup / follow poses and swing / follow times that satisfy throw_node's spline rule and the limits
   5. how far the ball misses when the gripper opens early/late or the release speed is off (timing sensitivity)
   6. optionally the release angle (20-55 deg) with the smallest landing spread for the gripper jitter
-  7. the pick pose to teach when the throw uses the other elbow branch than the current pick
+  7. the pick pose to teach when the throw uses the other elbow branch than the current pick, or (default) the
+     low FLIP pose the elbow changes sign at on every transfer
+  8. the CELL LIMITS for every move, on the interpolated trajectory and for every point of the housings (3D
+     envelope throw_robot/arm_geometry.py, the same code check_throw / throw_node use): highest point below the
+     reference params' safety.max_height (ceiling 1.75 m - 0.20 m), shoulder_pan inside safety.pan_range
 and prints a ready-to-paste block for config/throw_lab.yaml, can write a complete params file, and saves plots
 to docs/ for the report.
 
@@ -35,8 +39,9 @@ Model limits (state them in the report):
       gripper_latency 0.25 s = PRELIMINARY REAL value: mean of only 5 opens at 10 Hz (2026-12-16, 207-323 ms);
         re-measure with -n 20 or more before trusting it;
   * nominal UR10e DH parameters unless tool.kinematics_file gives this robot's calibration;
-  * the only obstacles it knows are the base plane (min_height), a wall behind the robot (max_behind) and the
-    upper arm (min_self_distance): NOT the real cell. The simulation and a slow real run stay mandatory.
+  * the only obstacles it knows are the base plane (min_height), a wall behind the robot (max_behind), the
+    upper arm (min_self_distance), the ceiling (safety.max_height, 3D) and the allowed pan range: NOT the rest of
+    the real cell. The simulation and a slow real run stay mandatory.
 """
 import argparse
 import copy
@@ -46,6 +51,10 @@ import sys
 
 import numpy as np
 import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the package root
+from throw_robot.arm_geometry import (ArmGeometry, hermite_samples, LABEL, line_samples,  # noqa: E402
+                                      pan_problem, PARTS, REACH_PARTS, STEP)
 
 G = 9.81                     # m/s^2
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
@@ -676,8 +685,43 @@ def evaluate_release(ctx, q_r):
     return d
 
 
-def complete_design(ctx, d):
-    """Add windup/follow poses and times. Sets d['problem'] if no feasible timing exists."""
+def swing_moves(ctx, d, step=STEP):
+    """The swing as the controller will run it: windup -> release (Hermite, release velocity) -> follow."""
+    z = np.zeros(6)
+    return [('windup -> release (swing)', hermite_samples(d['windup'], z, d['release'], d['qd'], d['T'], step)),
+            ('release -> follow', hermite_samples(d['release'], d['qd'], d['follow'], z, d['Tf'], step))]
+
+
+COARSE_STEP = 0.03          # rad: first pass; the fine STEP only where the coarse result is not clear-cut
+
+
+def adaptive_extremes(ctx, make, low_parts=REACH_PARTS, low_limit=None):
+    """extremes() of the samples make(step) returns: first coarse (its larger resolution bound included), the fine
+    STEP only if a limit (max_height, low_limit) lies inside the coarse uncertainty. Same verdict as the fine check,
+    ~10x faster for clear cases."""
+    g = ctx['geometry']
+    e = g.extremes(make(COARSE_STEP), low_parts)
+    hi_unsure = e['high'] > ctx['max_height'] >= e['high'] - 2 * e['res']
+    lo_unsure = low_limit is not None and e['low'] < low_limit <= e['low'] + 2 * e['res']
+    return g.extremes(make(STEP), low_parts) if hi_unsure or lo_unsure else e
+
+
+def ceiling_problem(ctx, what, samples):
+    """samples: (n, 6) array, or a function step -> samples (then checked coarse first)."""
+    e = (adaptive_extremes(ctx, samples) if callable(samples) else ctx['geometry'].extremes(samples))
+    samples = samples(COARSE_STEP) if callable(samples) else samples
+    if e['high'] > ctx['max_height']:
+        return f"{what}: {LABEL[e['high_part']]} {e['high']:.2f} m above max_height {ctx['max_height']}"
+    for q in (samples[0], samples[-1]):
+        problem = pan_problem(q, ctx['pan_range'], what)
+        if problem:
+            return problem
+    return None
+
+
+def complete_design(ctx, d, transfers=True):
+    """Add windup/follow poses and times (+ the transfer moves unless transfers=False).
+    Sets d['problem'] if no feasible timing exists."""
     T, w, why = choose_time(ctx, d['release'], d['qd'], 'swing')
     if T is None:
         d['problem'] = f'swing: {why}'
@@ -689,32 +733,54 @@ def complete_design(ctx, d):
     fw, ff = accel_factors(*ctx['vt_ratio'])
     peak = float(np.max(np.abs(d['qd'])))
     d.update(T=T, Tf=Tf, windup=w, follow=f, accel=max(fw * peak / T, ff * peak / Tf))
-    # Transfer moves pick -> windup and follow -> pick (rest-to-rest, peak speed 1.5 * distance / time): must be
-    # clear too, and slow enough for throw_node's arm.max_joint_velocity of the reference params. With the
-    # candle strategy each transfer is two rest-to-rest legs through the candle pose (section 10).
-    pick, via = ctx['q_ref'], candle_pose(ctx, w)
-    if via is None:
-        routes = (('to_windup', [('pick -> windup', pick, w)]), ('to_pick', [('follow -> pick', f, pick)]))
-    else:
-        d['candle'] = via
-        routes = (('to_windup', [('pick -> candle', pick, via), ('candle -> windup', via, w)]),
-                  ('to_pick', [('follow -> candle', f, via), ('candle -> pick', via, pick)]))
+    for k, (what, _) in enumerate(swing_moves(ctx, d, COARSE_STEP)):   # ceiling along the real (spline) swing
+        why = ceiling_problem(ctx, what, lambda step, k=k: swing_moves(ctx, d, step)[k][1])
+        if why:
+            d['problem'] = f'swing above max_height ({why})'
+            return d
+    if transfers:
+        add_transfers(ctx, d)
+    return d
+
+
+def leg_time(ctx, a, b, single_key=None):
+    """Rest-to-rest leg time: peak 1.5 * distance / time within the REFERENCE arm.max_joint_velocity, rounded up
+    to 0.5 s, at least 1 s (a single-leg transfer never faster than the reference timing)."""
     vmax = float(ctx['reference'].get('arm', {}).get('max_joint_velocity', 1.0))
-    timing = ctx['reference']['timing']
+    needed = 1.5 * float(np.max(np.abs(np.asarray(b) - np.asarray(a)))) / vmax
+    t = max(math.ceil(needed * 2) / 2, 1.0)
+    if single_key:
+        t = max(float(ctx['reference']['timing'][single_key]), t)
+    return t
+
+
+def add_transfers(ctx, d):
+    """Transfer moves pick -> windup and follow -> pick (rest-to-rest; peak speed 1.5 * distance / time): clear,
+    under the ceiling, inside the pan range and slow enough for throw_node's arm.max_joint_velocity of the
+    reference params. Flip strategy: each transfer = two legs through the low flip pose (section 10)."""
+    pick, w, f = ctx['q_ref'], d['windup'], d['follow']
+    if ctx.get('strategy') == 'flip':
+        flip, why = choose_flip(ctx, d)
+        if flip is None:
+            d['problem'] = f'flip: {why}'
+            return d
+        d['flip'] = flip
+        routes = (('to_windup', [('pick -> flip', pick, flip), ('flip -> windup', flip, w)]),
+                  ('to_pick', [('follow -> flip', f, flip), ('flip -> pick', flip, pick)]))
+    else:
+        routes = (('to_windup', [('pick -> windup', pick, w)]), ('to_pick', [('follow -> pick', f, pick)]))
     d['legs'] = []
     for key, legs in routes:
         total = 0.0
         for name, a, b in legs:
-            # the ball point may be low only on legs that start or end at the pick (it is at the table there)
-            why = path_problem(ctx, a, b, no_height=('tcp',) if 'pick' in name else ())
-            if why:
-                d['problem'] = f'{name}: {why}'
-                return d
-            needed = 1.5 * float(np.max(np.abs(np.asarray(b) - np.asarray(a)))) / vmax
-            t = math.ceil(needed * 2) / 2                              # round up to 0.5 s
-            if len(legs) == 1:
-                t = max(float(timing[key]), t)                        # never faster than the reference
-            t = max(t, 1.0)
+            if 'flip' not in name:          # flip legs: checked in 3D by choose_flip (pan leaves the plane)
+                # the ball point may be low only on legs that start or end at the pick (it is at the table there)
+                why = (path_problem(ctx, a, b, no_height=('tcp',) if 'pick' in name else ())
+                       or ceiling_problem(ctx, name, lambda step, a=a, b=b: line_samples(a, b, step)))
+                if why:
+                    d['problem'] = f'{name}: {why}'
+                    return d
+            t = leg_time(ctx, a, b, key if len(legs) == 1 else None)
             d['legs'].append((name, np.asarray(a, dtype=float), np.asarray(b, dtype=float), t))
             total += t
         d[key] = total
@@ -747,11 +813,15 @@ def search(ctx, cfg):
                 candidates.append(d)
     candidates.sort(key=lambda d: d['usage'])
     designs = []
+
+    def reject(d):
+        key = d['problem'].split(' (')[0]
+        rejected[key] = rejected.get(key, 0) + 1
+
     for d in candidates[:cfg['search'].get('max_complete', 400)]:
-        complete_design(ctx, d)
+        complete_design(ctx, d, transfers=False)
         if d['problem']:
-            key = d['problem'].split(' (')[0]
-            rejected[key] = rejected.get(key, 0) + 1
+            reject(d)
             continue
         d['score'] = objective(ctx, d)
         designs.append(d)
@@ -759,6 +829,10 @@ def search(ctx, cfg):
     distinct = []
     for d in designs:                                  # list clearly different alternatives only
         if all(np.max(np.abs(d['release'] - o['release'])) >= 0.2 for o in distinct):
+            add_transfers(ctx, d)                      # in score order: only as many as needed
+            if d['problem']:
+                reject(d)
+                continue
             distinct.append(d)
         if len(distinct) >= cfg['search']['top']:
             break
@@ -789,82 +863,178 @@ def _range(spec):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 10. Pick strategies: elbow-down pick on a stand vs elbow-up pick + elbow flip through a "candle" pose
+# 10. Pick strategies: elbow-down pick on a stand vs elbow-up pick + elbow flip through a low "flip" pose
 # ---------------------------------------------------------------------------------------------------------------
 # The fast throws need the elbow-down branch (section 3). Two ways to get there from a ball:
-#   stand:  teach an elbow-down pick. At table height the elbow would be in the table, so the ball sits on a
-#           stand (pick.raise). Every cycle stays in one branch.
-#   candle: keep the current elbow-up pick (ball on the table) and flip the elbow every cycle through the
-#           "candle" (arm pointing straight up: lift -90 deg, elbow 0, the stretched arm far above the table).
-#           Each transfer becomes two rest-to-rest legs: pick -> candle -> windup and follow -> candle -> pick.
-#           pick.candle = [lift, elbow, wrist_1]; wrist_1 null = halfway between the pick's and the windup's
-#           wrist_1 (the wrist turn is split over both legs instead of added).
-#           throw_node sends ONE move per transfer today; running this needs a via point there (not built yet).
+#   stand: teach an elbow-down pick. At table height the elbow would be in the table, so the ball sits on a
+#          stand (pick.raise). Every cycle stays in one branch.
+#   flip:  keep the current elbow-up pick (ball on the table) and change the elbow's sign every cycle at a FLIP
+#          pose: pick -> flip -> windup and follow -> flip -> pick, each leg rest-to-rest (throw_node poses.flip).
+#          The first version flipped through a vertical "candle" (arm straight up); its ball point reached
+#          1.69 m, over the ceiling limit (1.75 m - 0.20 m margin). The flip pose now is
+#            - the arm STRETCHED (elbow 0: the elbow changes sign exactly there),
+#            - TILTED by shoulder_lift (searched), so it stays under the ceiling,
+#            - wrist_1 (searched) folding the gripper sideways / down: the hand does not stick up above the wrist,
+#            - shoulder_pan turned into FREE SPACE: pick.flip.pan_range = where the stretched arm may point (from
+#              the cell layout); the pan in that range closest to the pick's (least rotation), wrist_2/3 = pick.
+#          Rules (3D envelope, every point of the housings, on the interpolated legs):
+#            - highest point <= safety.max_height on every leg (incl. the sampling resolution),
+#            - at the flip pose every point from the forearm to the ball >= pick.flip.min_clearance above the
+#              table (base plane); on the legs nothing from the forearm on sinks below the lower of that clearance
+#              and the leg's end poses (the hand starts at the table at the pick),
+#            - shoulder_pan inside safety.pan_range, wrist / hand away from the upper arm (min_self_distance),
+#            - leg times from throw_lab.yaml's 1.0 rad/s (rounded up to 0.5 s).
+#          Ranking: shortest total leg time, then the SMALLEST horizontal reach of the flip pose (less space swept
+#          over the cell), then the lowest highest point.
 # cycle_metrics() samples the whole cycle (transfers as straight joint-space lines, the swing on its splines)
-# and reports what the two options cost:
-#   * clearance: lowest elbow / wrist point over the cycle (joint AXES: the housings are ~0.06-0.08 m thicker);
-#   * swept area: area in the throwing plane covered by the arm (shoulder -> ball point, drawn 0.12 m thick) over
-#     the cycle, 1 cm raster. A plane projection: a proxy for how much space must be kept free, not a 3D volume;
-#   * cycle time and the peak joint speed of every transfer leg (1.5 * distance / time).
-LINK_RADIUS = 0.06          # m, half the drawn arm thickness for the swept area (UR10e links are ~0.12-0.15 m)
+# and reports, from the 3D envelope: highest point, lowest point of the forearm / wrist housings, the swept
+# FOOTPRINT (top view: floor area the arm + hand pass over, 2 cm raster), cycle time and leg speeds.
+FOOTPRINT_CELL = 0.02       # m
+LINK_RADIUS = 0.06          # m, arm thickness / 2 for the 2D stand check (UR10e links are ~0.12-0.15 m)
 
 
-def candle_pose(ctx, windup):
-    """Via pose for the candle strategy, or None for the stand strategy."""
-    if ctx.get('strategy') != 'candle':
-        return None
-    lift, elbow, wrist_1 = ctx['candle_spec']
-    q = np.array(ctx['q_ref'], dtype=float)
-    q[1], q[2] = float(lift), float(elbow)
-    q[3] = 0.5 * (ctx['q_ref'][3] + windup[3]) if wrist_1 is None else float(wrist_1)
-    return q
+def flip_candidates(ctx):
+    """Every flip pose on the (lift, wrist_1) grid that passes the pose-only rules, cached per context:
+    (Q (n, 6), horizontal reach (n,), highest point (n,), lowest reach point (n,))."""
+    spec, g, pick = ctx['flip_spec'], ctx['geometry'], ctx['q_ref']
+    key = (tuple(np.round(pick, 9)), repr(spec), ctx['max_height'], g.ball_radius, tuple(ctx['pan_range']),
+           repr(ctx['limits']))
+    if key in _FLIP_CACHE:                     # same pick / spec / limits: same candidates (tests: many contexts)
+        ctx['flip_cache'], ctx['flip_legs'] = _FLIP_CACHE[key]
+        return ctx['flip_cache']
+    lo, hi = spec['pan_range']
+    pan = min(max(float(pick[0]), lo), hi)               # least rotation into the free space
+    lifts = np.arange(*_range(spec['lift']))
+    w1s = np.arange(*_range(spec['wrist_1']))
+    L, W = np.meshgrid(lifts, w1s, indexing='ij')
+    Q = np.tile(pick, (L.size, 1))
+    Q[:, 0], Q[:, 1], Q[:, 2], Q[:, 3] = pan, L.ravel(), 0.0, W.ravel()
+    high, _ = g.highest(Q)
+    low, _ = g.lowest(Q)
+    ok = (high <= ctx['max_height']) & (low >= spec['min_clearance'])
+    ok &= np.array([pose_problem(ctx, np.r_[pick[0], q[1:]], no_height=('tcp', 'tool0')) is None
+                    if k else False for k, q in zip(ok, Q)])     # self distance (in the arm's own plane)
+    Q, high, low = Q[ok], high[ok], low[ok]
+    reach = np.zeros(len(Q))
+    for k in range(0, len(Q), 500):                       # max horizontal distance of any reach point
+        pts = g.part_points(Q[k:k + 500])
+        reach[k:k + 500] = np.max([np.linalg.norm(pts[n][..., :2], axis=2).max(axis=1) for n in REACH_PARTS],
+                                  axis=0)
+    ctx['flip_cache'], ctx['flip_legs'] = (Q, reach, high, low), {}
+    _FLIP_CACHE[key] = (ctx['flip_cache'], ctx['flip_legs'])
+    return ctx['flip_cache']
 
 
-def cycle_samples(ctx, d, n_leg=40, n_swing=60):
-    """[(segment name, q), ...] over one cycle: transfers (straight joint lines) + swing (splines)."""
-    out = []
-    for name, a, b, _ in d['legs']:
-        if name.endswith('-> pick'):
-            continue                                        # the return trip is listed after the swing
-        out += [(name, a + (b - a) * k / n_leg) for k in range(n_leg + 1)]
-    out += [('swing', state_at(d, dt)[0]) for dt in np.linspace(-d['T'], d['Tf'], n_swing)]
-    for name, a, b, _ in d['legs']:
-        if name.endswith('-> pick') or name.startswith('follow'):
-            if not name.startswith('pick'):
-                out += [(name, a + (b - a) * k / n_leg) for k in range(n_leg + 1)]
-    return out
+_FLIP_CACHE = {}
 
 
-def swept_mask(ctx, qs, cell=0.01, extent=((-1.6, 1.8), (-0.3, 2.0))):
-    """Boolean raster (z rows, s columns) of the throwing plane covered by the arm in any of the poses qs."""
-    (s0, s1), (z0, z1) = extent
-    S, Z = np.meshgrid(np.arange(s0, s1, cell), np.arange(z0, z1, cell))
-    mask = np.zeros(S.shape, dtype=bool)
-    order = ['shoulder', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3', 'tool0', 'tcp']
-    for q in qs:
-        pts = ctx['arm'].points(q)
-        xy = [np.array(ctx['plane'].sz(pts[n])) for n in order]
-        for a, b in zip(xy, xy[1:]):
-            ab = b - a
-            L2 = float(ab @ ab)
-            t = np.zeros(S.shape) if L2 < 1e-12 else np.clip(((S - a[0]) * ab[0] + (Z - a[1]) * ab[1]) / L2, 0, 1)
-            mask |= (S - (a[0] + t * ab[0])) ** 2 + (Z - (a[1] + t * ab[1])) ** 2 <= LINK_RADIUS ** 2
-    return mask, (S, Z), cell
+def flip_leg_problem(ctx, name, a, b):
+    g, clear = ctx['geometry'], ctx['flip_spec']['min_clearance']
+    ends = g.lowest(np.array([a, b]))[0]
+    floor = min(clear, float(ends.min())) - 1e-6
+    # rule for the low side: the SAMPLED minimum (not minus resolution: the end poses themselves sit exactly on
+    # the floor value) must not go below the floor -> compare e['low'] + res with floor, coarse first
+    e = g.extremes(line_samples(a, b, COARSE_STEP))
+    if e['high'] - e['res'] > ctx['max_height'] or e['low'] + e['res'] < floor:
+        return f"{name}: {'over max_height' if e['high'] - e['res'] > ctx['max_height'] else 'sinks too low'}"
+    if e['high'] > ctx['max_height'] or e['low'] + e['res'] < floor + 2 * e['res']:
+        e = g.extremes(line_samples(a, b))                # not clear-cut: fine samples
+    if e['high'] > ctx['max_height']:
+        return f"{name}: {LABEL[e['high_part']]} {e['high']:.2f} m over max_height"
+    if e['low'] + e['res'] < floor:
+        return f"{name}: {LABEL[e['low_part']]} sinks to {e['low'] + e['res']:.2f} m"
+    for q in (a, b):
+        problem = pan_problem(q, ctx['pan_range'], name)
+        if problem:
+            return problem
+    for q in line_samples(a, b, 0.06):                    # self distance in the arm's own plane (as before)
+        if pose_problem(ctx, np.r_[ctx['q_ref'][0], q[1:]], no_height=tuple(PARTS_2D)) is not None:
+            return f'{name}: wrist / hand too close to the upper arm'
+    return None
+
+
+PARTS_2D = ('base', 'shoulder', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3', 'tool0', 'tcp')
+
+
+def choose_flip(ctx, d, tries=200):
+    """Best flip pose for design d (needs its windup / follow): (q, None) or (None, reason)."""
+    Q, reach, high, _ = flip_candidates(ctx)
+    if not len(Q):
+        return None, 'no flip pose fits under max_height with the table clearance'
+    pick, w, f = ctx['q_ref'], d['windup'], d['follow']
+    vmax = float(ctx['reference'].get('arm', {}).get('max_joint_velocity', 1.0))
+
+    def t(a, b):                                          # leg_time(), vectorized over the candidates
+        return np.maximum(np.ceil(1.5 * np.abs(b - a).max(axis=-1) / vmax * 2) / 2, 1.0)
+    total = t(pick, Q) + t(Q, w) + t(f, Q) + t(Q, pick)
+    order = np.lexsort((high, np.round(reach, 2), total))
+    last = 'no candidate'
+    memo = ctx['flip_legs']                               # pick <-> flip legs do not depend on the design
+    for k in order[:tries]:
+        q = Q[k]
+        if k not in memo:
+            memo[k] = (flip_leg_problem(ctx, 'pick -> flip', pick, q)
+                       or flip_leg_problem(ctx, 'flip -> pick', q, pick))
+        last = memo[k]
+        for name, a, b in (('flip -> windup', q, w), ('follow -> flip', f, q)):
+            if last:
+                break
+            last = flip_leg_problem(ctx, name, a, b)
+        if not last:
+            return q, None
+    return None, last
+
+
+def cycle_moves(ctx, d):
+    """[(move name, samples (n, 6))] over one cycle in order: transfer to windup, swing, transfer back."""
+    legs = [(name, line_samples(a, b)) for name, a, b, _ in d['legs']]
+    to_windup = [m for m in legs if m[0].startswith('pick')] + [m for m in legs if m[0].endswith('-> windup')
+                                                               and not m[0].startswith('pick')]
+    back = [m for m in legs if m[0].startswith('follow')] + [m for m in legs if m[0].endswith('-> pick')
+                                                            and not m[0].startswith('follow')]
+    return to_windup + swing_moves(ctx, d) + back
+
+
+def footprint(ctx, Qs, cell=FOOTPRINT_CELL, extent=2.0):
+    """Top view raster (x, y in the base frame) of everything the arm + hand + ball cover in the poses Qs.
+    Every part is convex, so its top view is the convex polygon of its projected hull vertices."""
+    from scipy.spatial import ConvexHull
+    ax = np.arange(-extent, extent, cell) + cell / 2
+    X, Y = np.meshgrid(ax, ax, indexing='ij')
+    mask = np.zeros(X.shape, dtype=bool)
+    pts = ctx['geometry'].part_points(Qs)
+    r = ctx['geometry'].ball_radius
+    for name, P in pts.items():
+        for xy in P[..., :2]:
+            if name == 'ball':
+                c = xy[0]
+                mask |= (X - c[0]) ** 2 + (Y - c[1]) ** 2 <= r * r
+                continue
+            h = ConvexHull(xy)
+            lo, hi = xy.min(axis=0), xy.max(axis=0)
+            i0, i1 = np.searchsorted(ax, [lo[0], hi[0]])
+            j0, j1 = np.searchsorted(ax, [lo[1], hi[1]])
+            sub_x, sub_y = X[i0:i1, j0:j1], Y[i0:i1, j0:j1]
+            inside = np.all(sub_x[..., None] * h.equations[:, 0] + sub_y[..., None] * h.equations[:, 1]
+                            + h.equations[:, 2] <= 1e-9, axis=-1)
+            mask[i0:i1, j0:j1] |= inside
+    return mask, (X, Y), cell
 
 
 def cycle_metrics(ctx, d):
-    samples = cycle_samples(ctx, d)
-    low = (math.inf, None, None)
-    for name, q in samples:
-        pts = ctx['arm'].points(q)
-        for part in ('elbow', 'wrist_1', 'wrist_2', 'wrist_3'):
-            z = ctx['plane'].sz(pts[part])[1]
-            if z < low[0]:
-                low = (z, part, name)
-    pick_pts = ctx['arm'].points(ctx['q_ref'])
-    mask, _, cell = swept_mask(ctx, [q for _, q in samples])
-    transfers = [q for name, q in samples if name != 'swing']
-    t_mask, _, _ = swept_mask(ctx, transfers)
+    g = ctx['geometry']
+    moves = cycle_moves(ctx, d)
+    per_move, trace = [], []
+    for name, S in moves:
+        e = g.extremes(S, low_parts=REACH_PARTS[:4])            # lowest: forearm/elbow + wrist housings
+        per_move.append((name, e))
+        zmax, _ = g.highest(S)
+        zmin, _ = g.lowest(S, REACH_PARTS[:4])
+        trace.append((name, zmax, zmin))
+    high = max(per_move, key=lambda m: m[1]['high'])
+    low = min(per_move, key=lambda m: m[1]['low'])
+    poses = np.vstack([S[::max(1, len(S) // 40)] for _, S in moves])
+    mask, _, cell = footprint(ctx, poses)
     timing = ctx['reference']['timing']
     cycle = (float(timing['pick_wait']) + d['to_windup'] + float(timing['windup_hold']) + d['T'] + d['Tf']
              + d['to_pick'])
@@ -873,15 +1043,20 @@ def cycle_metrics(ctx, d):
         dq = np.abs(b - a)
         k = int(np.argmax(dq))
         legs.append((name, t, 1.5 * float(dq[k]) / t, JOINTS[k].replace('_joint', ''), float(dq[k])))
-    return {'low': low, 'pick_elbow_z': ctx['plane'].sz(pick_pts['elbow'])[1],
-            'pick_ball_z': ctx['plane'].sz(pick_pts['tcp'])[1], 'area': mask.sum() * cell ** 2,
-            'transfer_area': t_mask.sum() * cell ** 2, 'cycle': cycle, 'legs': legs,
-            'swing_peak': float(np.max(np.abs(d['qd']))), 'mask': mask}
+    return {'high': high, 'low': low, 'per_move': per_move, 'trace': trace, 'area': mask.sum() * cell ** 2,
+            'mask': mask, 'cycle': cycle, 'legs': legs, 'swing_peak': float(np.max(np.abs(d['qd'])))}
+
+
+def print_heights(m, limit):
+    print(f'    highest point per move (limit {limit} m, incl. sampling resolution) / lowest forearm+wrist housing:')
+    for name, e in m['per_move']:
+        print(f"      {name:26s} {e['high']:.3f} m ({LABEL[e['high_part']]:13s})   lowest {e['low']:+.3f} m "
+              f"({LABEL[e['low_part']]})")
 
 
 def compare_strategies(cfg, config_dir, docs, plot=True):
     rows = []
-    for strategy in ('stand', 'candle'):
+    for strategy in ('stand', 'flip'):
         c = copy.deepcopy(cfg)
         c.setdefault('pick', {})['strategy'] = strategy
         ctx = make_context(c, config_dir)
@@ -891,26 +1066,28 @@ def compare_strategies(cfg, config_dir, docs, plot=True):
             continue
         d = designs[0]
         rows.append((strategy, ctx, d, cycle_metrics(ctx, d)))
-    print(f"\nPick strategy comparison (release {cfg['release']['angle_deg']} deg, best design of each):")
+    print(f"\nPick strategy comparison (release {cfg['release']['angle_deg']} deg, best design of each, ceiling "
+          f"limit {rows[0][1]['max_height'] if rows else '?'} m):")
     for strategy, ctx, d, m in rows:
-        z, part, seg = m['low']
         print(f"\n  {strategy.upper()}: pick {fmt_pose(ctx['q_ref'])} ({ctx['pick_note']})")
-        if d.get('candle') is not None:
-            print(f"    candle pose      {fmt_pose(d['candle'])}")
-        print(f"    ball at pick     {m['pick_ball_z']:+.2f} m, elbow axis at pick {m['pick_elbow_z']:+.2f} m above "
-              f"the base plane")
-        print(f"    lowest elbow/wrist axis over the cycle: {z:+.3f} m ({part}, {seg})")
-        print(f"    swept area in the plane: {m['area']:.2f} m^2 (transfers alone {m['transfer_area']:.2f} m^2)")
+        if d.get('flip') is not None:
+            print(f"    flip pose        {fmt_pose(d['flip'])}")
+        (hn, he), (ln, le) = m['high'], m['low']
+        print(f"    highest point    {he['high']:.3f} m ({LABEL[he['high_part']]}, {hn})")
+        print(f"    lowest forearm/wrist housing {le['low']:+.3f} m ({LABEL[le['low_part']]}, {ln})")
+        print(f"    swept footprint (top view) {m['area']:.2f} m^2")
         print(f"    release {fmt_pose(d['release'])}, {d['speed']:.2f} m/s, swing peak {m['swing_peak']:.2f} rad/s, "
-              f"spread +-50 ms {spread(ctx, d, 0.05) * 100:.1f} cm")
+              f"spread +-10 ms {spread(ctx, d, 0.01) * 100:.1f} cm, +-50 ms {spread(ctx, d, 0.05) * 100:.1f} cm")
         print(f"    cycle time {m['cycle']:.1f} s (to_windup {d['to_windup']:.1f} s, to_pick {d['to_pick']:.1f} s)")
         for name, t, v, joint, dq in m['legs']:
             print(f"      {name:18s} {t:4.1f} s, biggest turn {joint} {math.degrees(dq):5.0f} deg, peak "
                   f"{v:.2f} rad/s")
+        print_heights(m, ctx['max_height'])
     if len(rows) == 2:
         (_, _, _, a), (_, _, _, b) = rows
-        print(f"\n  candle - stand: cycle {b['cycle'] - a['cycle']:+.1f} s, swept area "
-              f"{b['area'] - a['area']:+.2f} m^2, lowest elbow/wrist {b['low'][0] - a['low'][0]:+.3f} m")
+        print(f"\n  flip - stand: cycle {b['cycle'] - a['cycle']:+.1f} s, footprint {b['area'] - a['area']:+.2f} m^2, "
+              f"highest {b['high'][1]['high'] - a['high'][1]['high']:+.3f} m, lowest housing "
+              f"{b['low'][1]['low'] - a['low'][1]['low']:+.3f} m")
     if plot and rows:
         plot_strategies(rows, os.path.join(docs, 'pick_strategy_compare.png'))
     return rows
@@ -920,35 +1097,61 @@ def plot_strategies(rows, path):
     plt = _plt()
     if plt is None:
         return
-    fig, axes = plt.subplots(1, len(rows), figsize=(7 * len(rows), 6.5), sharey=True)
-    axes = np.atleast_1d(axes)
-    order = ['base', 'shoulder', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3', 'tool0', 'tcp']
-    for ax, (strategy, ctx, d, m) in zip(axes, rows):
-        _, (S, Z), cell = swept_mask(ctx, [ctx['q_ref']])
-        ax.contourf(S, Z, m['mask'].astype(float), levels=[0.5, 1.5], colors=['tab:blue'], alpha=0.18)
-        poses = [('pick', ctx['q_ref'], '0.55', '-')]
-        if d.get('candle') is not None:
-            poses.append(('candle', d['candle'], 'tab:green', '-'))
-        poses += [('windup', d['windup'], '0.3', ':'), ('release', d['release'], 'k', '-')]
-        for label, q, color, style in poses:
-            pts = ctx['arm'].points(q)
-            xy = np.array([ctx['plane'].sz(pts[n]) for n in order])
-            ax.plot(xy[:, 0], xy[:, 1], style, color=color, marker='o', ms=3, lw=2, label=f'arm at {label}')
-        ax.axhline(0.0, color='k', lw=1)
-        ax.axhline(ctx['limits']['min_height'], color='k', lw=0.5, ls=':', label='min_height')
-        if m['pick_ball_z'] > 0.05:
-            s_b = ctx['plane'].sz(ctx['arm'].tcp(ctx['q_ref']))[0]
-            hw = ctx['stand_half_width']
-            ax.add_patch(plt.Rectangle((s_b - hw, 0), 2 * hw, m['pick_ball_z'] - 0.03, color='tab:brown',
-                                       alpha=0.5, label='stand'))
-        z, part, seg = m['low']
-        ax.set_title(f"{strategy}: cycle {m['cycle']:.1f} s, swept {m['area']:.2f} m^2,\nlowest elbow/wrist axis "
-                     f"{z:.2f} m ({part}, {seg})", fontsize=10)
-        ax.set_xlabel('s: forward in the throwing plane [m]')
+    fig, axes = plt.subplots(2, len(rows), figsize=(7 * len(rows), 11), squeeze=False)
+    for col, (strategy, ctx, d, m) in enumerate(rows):
+        ax = axes[0, col]
+        _, (X, Y), cell = footprint(ctx, ctx['q_ref'][None])
+        ax.contourf(X, Y, m['mask'].astype(float), levels=[0.5, 1.5], colors=['tab:blue'], alpha=0.25)
+        g = ctx['geometry']
+        poses = [('pick', ctx['q_ref'], '0.4')]
+        if d.get('flip') is not None:
+            poses.append(('flip', d['flip'], 'tab:green'))
+        poses += [('release', d['release'], 'k')]
+        for label, q, color in poses:
+            F = g.frames(q[None])
+            chain = ['shoulder_link', 'upper_arm_link', 'forearm_link', 'wrist_1_link', 'wrist_2_link',
+                     'wrist_3_link', 'tool0']
+            xy = np.array([F[n][1][0, :2] for n in chain])
+            ax.plot(xy[:, 0], xy[:, 1], '-o', color=color, ms=3, lw=2, label=f'arm at {label} (joint frames)')
+        lo, hi = ctx['pan_range']
+        for a in (lo, hi):                                # allowed pan range: direction of a stretched arm
+            q = np.array(ctx['q_ref'], dtype=float)
+            q[0], q[1], q[2] = a, 0.0, 0.0
+            tip = g.frames(q[None])['wrist_1_link'][1][0, :2]
+            ax.plot([0, 1.9 * tip[0] / np.linalg.norm(tip)], [0, 1.9 * tip[1] / np.linalg.norm(tip)], ':',
+                    color='tab:red')
+        ax.plot([], [], ':', color='tab:red', label='safety.pan_range')
+        ax.set_title(f"{strategy}: swept footprint {m['area']:.2f} m^2 (top view)", fontsize=10)
+        ax.set_xlabel('x [m] (base_link)')
+        ax.set_ylabel('y [m]')
         ax.set_aspect('equal')
         ax.grid(alpha=0.3)
+        ax.legend(fontsize=8, loc='lower left')
+        ax = axes[1, col]
+        x0 = 0
+        for name, zmax, zmin in m['trace']:
+            x = x0 + np.linspace(0, 1, len(zmax))
+            ax.plot(x, zmax, color='tab:red', lw=1.5)
+            ax.plot(x, zmin, color='tab:blue', lw=1.5)
+            ax.axvline(x0, color='0.8', lw=0.8)
+            ax.text(x0 + 0.5, 0.02, name.replace(' (swing)', ''), rotation=90, fontsize=7, ha='center', va='bottom')
+            x0 += 1
+        ax.plot([], [], color='tab:red', label='highest point (arm + Hand-E + ball)')
+        ax.plot([], [], color='tab:blue', label='lowest forearm / wrist housing')
+        ax.axhline(ctx['max_height'] + 0.20, color='k', lw=1.5, label='ceiling')
+        ax.axhline(ctx['max_height'], color='k', ls='--', lw=1, label=f"limit {ctx['max_height']} m")
+        ax.axhline(0.0, color='tab:brown', lw=1.5, label='table / base plane')
+        if strategy == 'flip':
+            ax.axhline(ctx['flip_spec']['min_clearance'], color='tab:green', ls=':', label='flip min_clearance')
+        (hn, he) = m['high']
+        ax.set_title(f"{strategy}: highest {he['high']:.2f} m ({LABEL[he['high_part']]}, {hn}), "
+                     f"cycle {m['cycle']:.1f} s", fontsize=10)
+        ax.set_xticks([])
+        ax.set_xlabel('moves of one cycle (each scaled to the same width)')
+        ax.set_ylabel('height above the robot base [m]')
+        ax.set_ylim(-0.1, 1.9)
+        ax.grid(alpha=0.3, axis='y')
         ax.legend(fontsize=8, loc='upper right')
-    axes[0].set_ylabel('z: height above the base plane [m]')
     fig.tight_layout()
     fig.savefig(path, dpi=130)
     plt.close(fig)
@@ -966,15 +1169,15 @@ def cm(m):
     return 'never lands' if m is None or not math.isfinite(m) else f'{m * 100:+6.1f} cm'
 
 
-LEG_TIMINGS = {'pick -> candle': 'to_candle', 'candle -> windup': 'candle_to_windup',
-               'follow -> candle': 'follow_to_candle', 'candle -> pick': 'candle_to_pick'}
+LEG_TIMINGS = {'pick -> flip': 'to_flip', 'flip -> windup': 'flip_to_windup',
+               'follow -> flip': 'follow_to_flip', 'flip -> pick': 'flip_to_pick'}
 
 
 def design_timing(ctx, d):
-    """throw_node timing.* for a design. With the candle stop: the four leg times replace to_windup, and to_pick
+    """throw_node timing.* for a design. With the flip stop: the four leg times replace to_windup, and to_pick
     stays the reference value (throw_node uses it only for the first move from wherever the arm stands)."""
     t = dict(ctx['reference']['timing'], swing=d['T'], follow=d['Tf'])
-    if d.get('candle') is None:
+    if d.get('flip') is None:
         t.update(to_windup=d['to_windup'], to_pick=d['to_pick'])
     else:
         t.pop('to_windup', None)
@@ -1002,8 +1205,8 @@ def yaml_block(ctx, d):
         '    poses:',
         f"      pick:    {fmt_pose(ctx['q_ref'])}",
     ]
-    if d.get('candle') is not None:
-        lines.append(f"      candle:  {fmt_pose(d['candle'])}")
+    if d.get('flip') is not None:
+        lines.append(f"      flip:    {fmt_pose(d['flip'])}")
     lines += [
         f"      windup:  {fmt_pose(d['windup'])}",
         f"      release: {fmt_pose(d['release'])}",
@@ -1026,7 +1229,7 @@ _ParamsDumper.add_representer(
 
 
 def params_file(ctx, d, max_joint_velocity=None):
-    """Complete throw_node params dict: the reference file with the designed swing (pick, candle) put in, the
+    """Complete throw_node params dict: the reference file with the designed swing (pick, flip) put in, the
     node speed limit = max_joint_velocity (default limits.node_max_joint_velocity) and gripper.latency set to the
     design's latency."""
     params = copy.deepcopy(ctx['reference_file'])
@@ -1034,15 +1237,15 @@ def params_file(ctx, d, max_joint_velocity=None):
     rounded = {k: [round(float(x), 4) for x in d[k]] for k in ('windup', 'release', 'follow')}
     if ctx['pick_changed']:
         rounded['pick'] = [round(float(x), 4) for x in ctx['q_ref']]
-    if d.get('candle') is not None:
-        rounded['candle'] = [round(float(x), 4) for x in d['candle']]
+    if d.get('flip') is not None:
+        rounded['flip'] = [round(float(x), 4) for x in d['flip']]
     pick = rounded.get('pick', p['poses']['pick'])
-    for name in ('candle', 'windup', 'release', 'follow'):     # pan / wrist_2 / wrist_3: EXACTLY the pick's
-        if name in rounded:
-            for k in (0, 4, 5):
+    for name in ('flip', 'windup', 'release', 'follow'):       # pan (not the flip) / wrist_2 / wrist_3:
+        if name in rounded:                                    # EXACTLY the pick's
+            for k in ((4, 5) if name == 'flip' else (0, 4, 5)):
                 rounded[name][k] = pick[k]
     poses = {}
-    for name in ('pick', 'candle', 'windup', 'release', 'follow'):      # keep the cycle order in the file
+    for name in ('pick', 'flip', 'windup', 'release', 'follow'):        # keep the cycle order in the file
         if name in rounded or name in p['poses']:
             poses[name] = rounded.get(name, p['poses'].get(name))
     p['poses'] = poses
@@ -1090,15 +1293,19 @@ def write_params(ctx, d, path, slow=False):
         f"Measure >= 20 pairs, then update.",
         "# Use ONLY with the lab supervisor's OK: check_throw with this file -> simulation -> real robot.",
     ]
-    if d.get('candle') is not None:
-        header.append('# Pick = the current elbow-up pick; the transfers stop at poses.candle (arm straight up, '
-                      '~1.7 m high: check the ceiling) to flip the elbow high above the table.')
+    if d.get('flip') is not None:
+        hi = max(ctx['geometry'].extremes(S)['high'] for _, S in cycle_moves(ctx, d))
+        header.append(f"# Pick = the current elbow-up pick; the transfers stop at poses.flip (stretched arm, tilted, "
+                      f"pan {math.degrees(d['flip'][0] - ctx['q_ref'][0]):+.0f} deg from the pick: check that "
+                      f"direction is free) where the elbow changes sign.")
+        header.append(f"# Highest point of the whole cycle {hi:.3f} m <= safety.max_height {ctx['max_height']} m "
+                      f"(checked again by check_throw / throw_node).")
     if ctx['pick_changed']:
         elbow_z = ctx['plane'].sz(ctx['arm'].points(ctx['q_ref'])['elbow'])[1]
         header.append(f'# NEW PICK POSE (elbow branch {ctx["branch"]}, {ctx["pick_note"]}): teach/verify it on the '
                       f'pendant before the first run.')
         header.append(f'# Elbow AXIS at the pick only {elbow_z:.2f} m above the table (housing ~0.07 m thick): '
-                      f'compare with the candle strategy (--pick-strategy compare, README).')
+                      f'compare with the flip strategy (--pick-strategy compare, README).')
     with open(path, 'w') as f:
         f.write('\n'.join(header) + '\n')
         yaml.dump(params_file(ctx, d, limit), f, Dumper=_ParamsDumper, sort_keys=False, default_flow_style=False)
@@ -1125,8 +1332,11 @@ def report(ctx, d):
     print(f"  follow          {fmt_pose(d['follow'])}")
     print('Transfer moves    ' + ', '.join(f'{name} {dur:.1f} s' for name, _, _, dur in d['legs'])
           + ' (each rest-to-rest, slow enough for arm.max_joint_velocity of the reference params; paths clear)')
-    if d.get('candle') is not None:
-        print(f"  candle stop     {fmt_pose(d['candle'])} (arm straight up: elbow flips high above the table)")
+    if d.get('flip') is not None:
+        print(f"  flip stop       {fmt_pose(d['flip'])} (stretched arm, tilted, pan "
+              f"{math.degrees(d['flip'][0] - ctx['q_ref'][0]):+.0f} deg: the elbow changes sign here)")
+    print_heights({'per_move': [(name, ctx['geometry'].extremes(S, REACH_PARTS[:4]))
+                                for name, S in cycle_moves(ctx, d)]}, ctx['max_height'])
     print(f"Pick to teach     {fmt_pose(ctx['q_ref'])}  (elbow branch {ctx['branch']}: {ctx['pick_note']})")
     if ctx['pick_changed']:
         ref = ctx['q_ref_original']
@@ -1319,13 +1529,32 @@ def make_context(cfg, config_dir):
     ctx['stand'], ctx['stand_half_width'] = None, float(pick_cfg.get('stand_half_width', 0.05))
     ctx['min_elbow_bend'] = float(pick_cfg.get('min_elbow_bend', 1.0))
     ctx['strategy'] = pick_cfg.get('strategy', 'stand')
-    ctx['candle_spec'] = pick_cfg.get('candle', [-math.pi / 2, 0.0, None])
+    if ctx['strategy'] not in ('stand', 'flip'):
+        raise SystemExit(f"pick.strategy must be stand or flip (is {ctx['strategy']}; 'candle' was replaced by "
+                         f"'flip': the vertical candle breaks the ceiling limit)")
+    flip = dict(pick_cfg.get('flip', {}))
+    ctx['flip_spec'] = {'pan_range': [float(x) for x in flip.get('pan_range', [q_pick[0], q_pick[0]])],
+                        'lift': flip.get('lift', [-3.14, 0.0, 0.02]),
+                        'wrist_1': flip.get('wrist_1', [-6.28, 6.28, 0.05]),
+                        'min_clearance': float(flip.get('min_clearance', 0.25))}
+    # Cell limits: from the reference params' safety section (throw_lab.yaml = one place for the cell)
+    safety = ref.get('safety', {})
+    if 'max_height' not in safety or 'pan_range' not in safety:
+        raise SystemExit(f'{ref_path}: safety.max_height and safety.pan_range missing (cell limits)')
+    ctx['max_height'] = float(safety['max_height'])
+    ctx['pan_range'] = [float(x) for x in safety['pan_range']]
+    ctx['geometry'] = ArmGeometry(float(safety.get('ball_radius', 0.025)))
+    lo, hi = ctx['flip_spec']['pan_range']
+    if not (ctx['pan_range'][0] <= lo <= hi <= ctx['pan_range'][1]):
+        raise SystemExit(f'pick.flip.pan_range {[lo, hi]} must lie inside safety.pan_range {ctx["pan_range"]}')
+    if pan_problem(q_pick, ctx['pan_range'], 'reference pick'):
+        raise SystemExit(pan_problem(q_pick, ctx['pan_range'], 'reference pick'))
     other_branch = branch_sign(ctx['branch']) * q_pick[ELBOW] < 0
-    if ctx['strategy'] == 'candle' and other_branch:
-        pick, raised, note = q_pick.copy(), 0.0, 'reference pick kept, elbow flips through the candle pose'
+    if ctx['strategy'] == 'flip' and other_branch:
+        pick, raised, note = q_pick.copy(), 0.0, 'reference pick kept, elbow flips at the flip pose'
     else:
-        if ctx['strategy'] == 'candle':
-            ctx['strategy'] = 'stand'                  # same branch: nothing to flip, no candle needed
+        if ctx['strategy'] == 'flip':
+            ctx['strategy'] = 'stand'                  # same branch: nothing to flip
         pick, raised, note = choose_pick(ctx, ctx['branch'], pick_cfg.get('raise', [0.0, 0.6, 0.02]),
                                          pick_cfg.get('shift', [-0.4, 0.6, 0.05]))
     if pick is None:
@@ -1345,8 +1574,10 @@ def load_config(args):
     for (section, key), value in simple.items():
         if value is not None:
             cfg.setdefault(section, {})[key] = value
-    if args.pick_strategy in ('stand', 'candle'):
+    if args.pick_strategy in ('stand', 'flip'):
         cfg.setdefault('pick', {})['strategy'] = args.pick_strategy
+    if args.flip_pan_range is not None:
+        cfg.setdefault('pick', {}).setdefault('flip', {})['pan_range'] = args.flip_pan_range
     if args.tcp_offset is not None:
         cfg.setdefault('tool', {})['tcp_offset'] = args.tcp_offset
     if args.kinematics is not None:
@@ -1392,8 +1623,10 @@ def main(argv=None):
     ap.add_argument('--release-pose', type=float, nargs=6, metavar='Q', help='fixed release pose (no search)')
     ap.add_argument('--branch', choices=['positive', 'negative', 'any'], help='elbow branch (pick and throw)')
     ap.add_argument('--objective', choices=['spread', 'usage'], help='how to rank designs')
-    ap.add_argument('--pick-strategy', choices=['stand', 'candle', 'compare'],
-                    help='elbow-down pick on a stand, or elbow-up pick + candle flip; compare = both (section 10)')
+    ap.add_argument('--pick-strategy', choices=['stand', 'flip', 'compare'],
+                    help='elbow-down pick on a stand, or elbow-up pick + low flip pose; compare = both (section 10)')
+    ap.add_argument('--flip-pan-range', type=float, nargs=2, metavar=('MIN', 'MAX'),
+                    help='shoulder_pan range (rad) where the stretched arm may point during the flip (free space)')
     ap.add_argument('--mode', choices=['minmax', 'lift_elbow', 'pinv'], help='joint velocity choice')
     ap.add_argument('--vt-ratio', type=float, nargs=2, metavar=('SWING', 'FOLLOW'),
                     help='v*T/distance of the swing and follow splines, each in [1.5, 3] (default 2 2)')

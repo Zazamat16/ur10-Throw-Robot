@@ -7,7 +7,7 @@ target:
   height: 0.0            # m, target height in the robot base frame (0 = base mounting plane = table top here)
 
 release:
-  angle_deg: 20.0        # direction of the ball at release, degrees above horizontal (--sweep: 20 best; candle: 30+ infeasible)
+  angle_deg: 20.0        # direction of the ball at release, degrees above horizontal (--sweep: 20 best)
   # The ball must fly at least this far horizontally. Without it the "best" design (lowest joint speeds) just
   # stretches the arm out and drops the ball right in front of the target (1.5 m is almost within reach).
   min_flight_distance: 1.0   # m
@@ -52,18 +52,28 @@ search:
 pick:
   # How the throw's elbow branch is reached from a ball (tool section 10; compare both: --pick-strategy compare):
   #   stand:  teach an elbow-down pick; the ball sits on a stand (elbow would be in the table otherwise)
-  #   candle: keep the current elbow-up pick, flip the elbow every cycle through the candle pose below
-  #           (throw_node poses.candle: the transfers stop there). CHOSEN 2026-12-17 (more table clearance,
-  #           no stand, keeps the pick that already ran on the real robot)
-  strategy: candle
+  #   flip:   keep the current elbow-up pick, change the elbow's sign every cycle at a low flip pose (below;
+  #           throw_node poses.flip: the transfers stop there). Chosen 2026-12-17 (table clearance, no stand,
+  #           keeps the pick that already ran on the real robot). It replaces the vertical "candle" (arm straight
+  #           up), which reached 1.69 m: over the ceiling limit (safety.max_height in throw_lab.yaml).
+  strategy: flip
   # stand: ball raised by this much (min, max, step in m) and, if needed, moved along the throw (shift: min, max,
   # step in m) until the elbow and wrists clear the table AND the stand column under the ball.
   raise: [0.0, 0.6, 0.02]
   shift: [-0.4, 0.6, 0.05]
   stand_half_width: 0.05   # m, half width of the stand column in the throwing plane (a post of ~10 cm)
   min_elbow_bend: 1.0      # rad, |elbow| at the stand pick: no nearly stretched picks at the edge of the reach
-  # candle: [shoulder_lift, elbow, wrist_1] of the via pose; wrist_1 null = halfway between pick and windup
-  candle: [-1.5708, 0.0, null]
+  # flip pose = stretched arm (elbow 0), tilted by shoulder_lift, wrist_1 folds the gripper sideways / down,
+  # wrist_2 / wrist_3 = pick. Searched on this grid; the cell limits (ceiling, pan range) come from the reference
+  # params' safety section (throw_lab.yaml).
+  flip:
+    # shoulder_pan range (rad) where the STRETCHED arm may point during the flip = free space in the cell.
+    # PLACEHOLDER (pick pan 4.45 + 45 .. + 90 deg): set it from the real cell layout. The designer uses the pan in
+    # this range closest to the pick's (least rotation). Must lie inside safety.pan_range.
+    pan_range: [5.24, 6.02]
+    lift: [-3.14, 0.0, 0.02]          # shoulder_lift grid (min, max, step), rad
+    wrist_1: [-6.28, 6.28, 0.05]      # wrist_1 grid
+    min_clearance: 0.25               # m: at the flip pose every point from the forearm to the ball above the table
 
 swing:
   # v*T / distance of the windup->release and release->follow splines, each in [1.5, 3] (throw_node rule):

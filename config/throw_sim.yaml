@@ -29,6 +29,11 @@ throw_node:                    # must match the node name
 
     # [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3]
     # During the swing (windup/release/follow) only shoulder_lift, elbow and wrist_1 may differ.
+    safety:
+      # Cell limits (see throw_lab.yaml). The simulation has no cell: same ceiling as the lab, any pan.
+      max_height: 1.55
+      pan_range: [-6.2832, 6.2832]
+      ball_radius: 0.025
     poses:
       pick:    [0.0, -1.57, 1.57, -1.57, -1.57, 0.0]
       windup:  [0.0, -2.20, 2.00, -1.57, -1.57, 0.0]

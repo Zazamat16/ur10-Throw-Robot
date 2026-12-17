@@ -30,6 +30,15 @@ throw_node:
       trigger: joint_states
 
     # [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3]
+    safety:
+      # CELL LIMITS, checked by check_throw / throw_node before anything moves (throw_robot/arm_geometry.py):
+      # every point of arm + Hand-E + ball (housings included, not just the joint axes) stays below max_height
+      # along every move, checked on the interpolated trajectory. Ceiling 1.75 m above the robot base - 0.20 m.
+      max_height: 1.55
+      # shoulder_pan must stay inside [min, max] (rad) in every pose and move. PLACEHOLDER (pick pan 4.45
+      # -45 deg .. +90 deg): set it from the real cell layout (where may the arm point?).
+      pan_range: [3.66, 6.02]
+      ball_radius: 0.025      # m, ball = sphere around the fingertip point (Hand-E stroke 50 mm)
     poses:
       pick:    [4.45, -1.186, 2.13, -2.39, 4.71, 3.0892328]
       # pick: read from the real robot. windup/release/follow: computed 2026-12-16 (forward kinematics), then run
