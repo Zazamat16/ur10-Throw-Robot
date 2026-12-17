@@ -295,7 +295,8 @@ def test_flip_strategy_keeps_the_pick_and_flips_low_under_the_ceiling():
     assert d['release'][dt.ELBOW] < 0 < ctx['q_ref'][dt.ELBOW]          # flips every cycle ...
     flip = d['flip']
     assert flip[dt.ELBOW] == 0.0                                        # ... at a stretched arm,
-    assert flip[0] == pytest.approx(ctx['flip_spec']['pan_range'][0])   # turned into the free space (least turn)
+    lo, hi = ctx['flip_spec']['pan_range']                               # pan in the free range, least turn:
+    assert flip[0] == pytest.approx(min(max(ctx['q_ref'][0], lo), hi))  # every side free -> no turn at all
     names = [leg[0] for leg in d['legs']]
     assert names == ['pick -> flip', 'flip -> windup', 'follow -> flip', 'flip -> pick']
     assert d['to_windup'] == pytest.approx(d['legs'][0][3] + d['legs'][1][3])
@@ -317,7 +318,7 @@ def test_the_vertical_candle_breaks_the_ceiling():
 
 def test_flip_vs_stand_clearance_height_and_cycle_time():
     # Documented comparison (2026-12-17, 20 deg, ceiling limit 1.55 m): the flip keeps the arm higher above the
-    # table but comes closer to the ceiling and costs cycle time and floor area
+    # table but comes closer to the ceiling and costs cycle time
     m = {}
     for strategy in ('stand', 'flip'):
         ctx, cfg = context(**{'pick.strategy': strategy, 'release.angle_deg': 20.0})
@@ -326,7 +327,7 @@ def test_flip_vs_stand_clearance_height_and_cycle_time():
     assert m['flip']['low'][1]['low'] > m['stand']['low'][1]['low'] + 0.1
     assert m['stand']['high'][1]['high'] < m['flip']['high'][1]['high'] <= 1.55
     assert m['flip']['cycle'] > m['stand']['cycle']
-    assert m['flip']['area'] > m['stand']['area']
+    assert m['flip']['area'] < m['stand']['area'] + 0.05                 # no base turn: no extra floor area
     for strategy in m:
         assert all(v <= 1.0 + 1e-9 for _, _, v, _, _ in m[strategy]['legs'])
 

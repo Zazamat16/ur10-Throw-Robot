@@ -85,7 +85,8 @@ We reuse existing drivers; only the task logic is ours. `throw_node` is an actio
   resolution bound (R_MAX 2.334 m * max step ~ 7 mm), aborts "cell limits broken:" with all problems + a highest
   point per move table; pan checked at both ends of every move. move_arm/move_route also check the line from the
   CURRENT pose (first move). check_throw prints a "Cell limits:" block (highest + lowest forearm..ball per move).
-  throw_lab*.yaml: pan_range [3.66, 6.02] = PLACEHOLDER (pick pan -45..+90 deg), to set from the real cell layout;
+  throw_lab*.yaml: pan_range [2.88, 6.02] = GUARD only (pick pan +-90 deg; every side of the cell is free, me
+  2026-12-17): catches poses one turn off / unexpected start poses;
   throw_sim.yaml: [-2pi, 2pi]. FK = nominal UR10e (calibration not used here yet; equals the designer to 1e-9 m).
 - Startup checks simulate the splines: abort if the arm would overshoot windup/follow (need |v|*T <= 3*distance),
   if any planned speed > `arm.max_joint_velocity`, or if pan/wrist_2/wrist_3 differ between swing poses.
@@ -183,7 +184,9 @@ was half the range of those 5 samples: removed 2026-12-17.)
   up -> ball at 1.688 m (pick -> candle 1.695 m incl. resolution): 0.14 m over the new 1.55 m limit -> refused.
   flip (DEFAULT since the ceiling constraint, 2026-12-17): current elbow-up pick kept, elbow flips at a LOW stretched
   pose: grid lift [-3.14..0, 0.02] x wrist_1 [-6.28..6.28, 0.05], elbow 0, pan = the value in pick.flip.pan_range
-  closest to the pick pan (placeholder [5.24, 6.02] = pick +45..+90 deg), wrist_2/3 = pick. Pose filter: highest
+  closest to the pick pan (now [2.88, 6.02] -> pan = pick pan, NO base turn; pan never changes a height, it
+  only moves where the stretched arm sticks out; the first version turned +45 deg because of a made-up
+  placeholder range [5.24, 6.02]: same heights + leg times, footprint 0.69 instead of 0.34 m^2), wrist_2/3 = pick. Pose filter: highest
   <= max_height, forearm..ball >= pick.flip.min_clearance 0.25 at the flip, self distance; legs: ceiling, no dip
   below min(0.25, end poses), pan range; ranked by total leg time, then reach, then height. Checks coarse first
   (0.03 rad), fine (0.003) only when the result is within the coarse uncertainty; flip candidates + pick<->flip
@@ -204,25 +207,24 @@ RESULTS (nominal, 1.5 m target at table height, elbow negative, node limit 1.9 r
 - STAND vs FLIP with the ceiling limit (20 deg, --pick-strategy compare, docs/pick_strategy_compare.png, 3D
   envelope along every move): highest point 1.327 (ball, release->follow) vs 1.486 m (ball, flip->windup);
   lowest forearm/wrist housing 0.033 (forearm/elbow, pick->windup) vs 0.143 m (wrist 3 leaving the pick; >= 0.23 m
-  away from the pick); top-view footprint 0.35 vs 0.69 m^2; cycle 14.6 vs 18.5 s (+3.9); transfer peaks <= 0.94 vs
+  away from the pick); top-view footprint 0.35 vs 0.34 m^2; cycle 14.6 vs 18.5 s (+3.9); transfer peaks <= 0.94 vs
   <= 0.99 rad/s; swing peak 1.81 vs 1.83 rad/s; spread +-10/+-50 ms 4.8/24.0 vs 4.8/24.4 cm.
   RECOMMENDATION: flip (table clearance, no stand, keeps the real-tested pick, fits under 1.55 with 6 cm spare).
 - Table above = stand pick. FLIP sweep: 20 deg 2.44 m/s, spread +-10 ms 4.8, +-50 24.4, +-5 % 15.7 cm; 25 deg
   35.2, 30 deg 46.3 cm (+-50); 35+ infeasible.
 - config/throw_lab_fast.yaml = FLIP version (20 deg, release [4.45,-0.44,-1.74,-2.39,...], flip
-  [5.24,-1.20,0,-0.68,4.71,3.0892] = pan +45 deg, arm 21 deg from vertical, gripper 72 deg down; windup
+  [4.45,-1.20,0,-0.68,4.71,3.0892] = pick pan (no turn), arm 21 deg from vertical, gripper 72 deg down; windup
   [4.45,-0.6279,-2.6529,-3.3029,...], follow [4.45,-0.2521,-0.8271,-1.4771,...], swing 1.0 s, follow 1.0, peak
   1.83 rad/s, legs 3.5/4.0/1.5/3.5 s <= 0.99 rad/s). throw_lab_flip_slow.yaml: swing 1.93 s, peak 0.95, limit 1.0.
   Highest point per move (both): pick->flip 1.388 (wrist 2), flip->windup 1.486 (ball), swing 1.224 (ball),
   release->follow 1.272 (ball), follow->flip 1.388, flip->pick 1.388 m. throw_lab.yaml 1.226/1.376/1.376/1.340,
   throw_sim.yaml <= 0.990.
-  Mock 2026-12-17 (domain 78, lab start pose): both check_throw READY, 1 cycle exit 0, RELEASE ERROR +0.81 ms
-  (fast) / +0.59 ms (slow); /joint_states recorder through the 3D envelope: highest point REALLY reached 1.479 m,
-  pan 4.44..5.24, both flip passes elbow 0.0000 lift -1.2000 speed < 0.002 rad/s.
+  Mock 2026-12-17 (domain 78, lab start pose): both check_throw READY, 1 cycle exit 0, RELEASE ERROR +1.39 ms
+  (fast) / +0.71 ms (slow); /joint_states recorder through the 3D envelope: highest point REALLY reached 1.479 m,
+  pan 4.4500 all cycle (no base turn), both flip passes elbow 0.0000 lift -1.2000 speed < 0.002 rad/s.
 - Elbow kept up (--branch positive, hardware limits): min_flight 0.6 m feasible, 1.0 m impossible.
 - Slider 90 % -> -16 cm: throws only at 100 %. Current throw_lab.yaml (--evaluate): lands 0.92 m from base axis.
-Open decisions (supervisor): max_joint_velocity 1.9; the real pan ranges (safety.pan_range in throw_lab*.yaml,
-pick.flip.pan_range in design_throw.yaml: which side of the cell is free for the +45 deg flip); gripper rate
+Open decisions (supervisor): max_joint_velocity 1.9; gripper rate
 (model: 50 Hz -> 5 cm instead of 25 cm); measure the real gripper (>= 20 pairs, jitter, 10/25/50 Hz CSVs).
 
 ## Git / GitHub
@@ -246,7 +248,7 @@ pick.flip.pan_range in design_throw.yaml: which side of the cell is free for the
 - Git identity (global): Azamat Katymgali <GitHub noreply address>, never the private email.
 - Tests: `python3 -m pytest src/throw_robot/test/` (from ~/ros2_ws, sourced): test_throw_logic.py (29, incl.
   planned trigger + the real config files loaded through ThrowConfig with a private rclpy context: flip legs,
-  ceiling/pan/candle refusals) = 32 + test_arm_geometry.py (5: FK vs designer, sampling bound, ball/housings)
+  ceiling/pan/candle refusals) = 32 + test_arm_geometry.py (6: FK vs designer, sampling bound, ball/housings, pan)
   + test_design_throw.py (27, ~3 min: small searches, flip under the ceiling, stand vs flip) + test_gripper_latency_tool.py (4).
   ament_python + --symlink-install: a RENAMED config file leaves a dangling link in build/throw_robot/config/ ->
   setup.py's glob finds it -> "can't copy ... doesn't exist" -> delete that link, build again.
@@ -489,9 +491,9 @@ Before the first motion (when allowed):
 - [x] Candle chosen (2026-12-17, me); stand kept as --pick-strategy stand
 - [x] Ceiling 1.75 m: cell limits (safety.max_height 1.55 + safety.pan_range) in throw_node/check_throw, 3D
       envelope along every move; vertical candle (1.69 m) replaced by the low flip (1.49 m) (2026-12-17, mock OK)
-- [ ] Set safety.pan_range (throw_lab*.yaml) + pick.flip.pan_range (design_throw.yaml) from the real cell layout,
-      then re-run design_throw.py --sweep --out-yaml ... --out-yaml-slow ... and check_throw
-- [ ] Supervisor: OK for the flip (+45 deg pan, 1.49 m) and 1.9 rad/s; first real flip run with
+- [x] Pan ranges: every side of the cell is free (me, 2026-12-17) -> flip without base turn, safety.pan_range =
+      guard pick +-90 deg (mock OK)
+- [ ] Supervisor: OK for the flip (no base turn, 1.49 m) and 1.9 rad/s; first real flip run with
       throw_lab_flip_slow.yaml (slider low, no ball), then throw_lab_fast.yaml (throws only at 100 % slider!)
 - [x] throw_node: latency compensation on the PLANNED spline (2026-12-17; mock +28.78 ms -> +0.3..+2.0 ms)
 - [x] design_throw: stand vs candle comparison; labels mock/real/model for gripper numbers (2026-12-17)

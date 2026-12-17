@@ -68,9 +68,10 @@ pick:
   # params' safety section (throw_lab.yaml).
   flip:
     # shoulder_pan range (rad) where the STRETCHED arm may point during the flip = free space in the cell.
-    # PLACEHOLDER (pick pan 4.45 + 45 .. + 90 deg): set it from the real cell layout. The designer uses the pan in
-    # this range closest to the pick's (least rotation). Must lie inside safety.pan_range.
-    pan_range: [5.24, 6.02]
+    # The designer uses the pan in this range closest to the pick's (least rotation). Must lie inside
+    # safety.pan_range. Every side is free (2026-12-17) -> the whole guard range -> pan = pick pan, no base turn.
+    # (pan never changes any height: it turns the whole arm about the vertical axis.)
+    pan_range: [2.88, 6.02]
     lift: [-3.14, 0.0, 0.02]          # shoulder_lift grid (min, max, step), rad
     wrist_1: [-6.28, 6.28, 0.05]      # wrist_1 grid
     min_clearance: 0.25               # m: at the flip pose every point from the forearm to the ball above the table

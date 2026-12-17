@@ -74,3 +74,13 @@ def test_reach_parts_and_ball_at_the_pick():
     # at the pick the fingertips are at the table (base plane): the ball sphere reaches just below z = 0
     zmin, i = G.lowest(np.array([PICK]))
     assert REACH_PARTS[i[0]] == 'ball' and -0.05 < zmin[0] < 0.0
+
+
+def test_shoulder_pan_never_changes_a_height():
+    # pan turns the whole arm about the vertical base axis: a base turn can't help (or hurt) the ceiling check
+    Q = np.random.default_rng(5).uniform(-3.0, 3.0, size=(50, 6))
+    turned = Q.copy()
+    turned[:, 0] += 0.79
+    for part in PARTS:
+        assert G.heights(turned)[part][0] == pytest.approx(G.heights(Q)[part][0], abs=1e-12)
+        assert G.heights(turned)[part][1] == pytest.approx(G.heights(Q)[part][1], abs=1e-12)

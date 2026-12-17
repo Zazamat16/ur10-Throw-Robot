@@ -171,7 +171,7 @@ python3 tools/design_throw.py --sweep                          # also search the
 # how throw_lab_fast.yaml and throw_lab_flip_slow.yaml were made:
 python3 tools/design_throw.py --sweep --out-yaml config/throw_lab_fast.yaml --out-yaml-slow config/throw_lab_flip_slow.yaml
 python3 tools/design_throw.py --angle 20 --pick-strategy compare   # elbow-down pick on a stand vs low flip
-python3 tools/design_throw.py --flip-pan-range 5.24 6.02        # where the flip may turn to (from the cell layout)
+python3 tools/design_throw.py --flip-pan-range 5.24 6.02        # e.g. force the flip to turn 45 deg (if the cell needs it)
 python3 tools/design_throw.py --pick-strategy stand --out-yaml /tmp/stand.yaml   # the stand version (not chosen)
 python3 tools/design_throw.py --branch positive --min-flight 0.6  # keep the current elbow-up pick (short throws)
 python3 tools/design_throw.py --release-pose 4.45 -1.6 0.8 -2.39 4.71 3.0892   # check one release pose
@@ -225,9 +225,9 @@ What it does (the math is explained in the comments, for the report):
 - **The slider must be at 100 %.** At 90 % the throw lands 16 cm short.
 - **`throw_lab.yaml` stays as it is** (1.0 rad/s, gentle toss, lands 0.92 m from the base axis).
 - **Simulation runs (2026-12-17, flip versions, mock from the lab start pose):**
-  - `throw_lab_fast.yaml`: `check_throw` READY, full cycle exit 0, RELEASE ERROR +0.8 ms.
-  - `throw_lab_flip_slow.yaml`: READY, full cycle exit 0, RELEASE ERROR +0.6 ms.
-  - A recorder on `/joint_states` (500 Hz), every sample through the 3D envelope: highest point actually reached **1.479 m** (ball, flip → windup; planned 1.486 m incl. the 7 mm sampling margin), pan stayed in 4.44..5.24 rad. Both flip passes: elbow 0.0000, lift −1.2000, joint speed < 0.002 rad/s, so the arm really stops there.
+  - `throw_lab_fast.yaml`: `check_throw` READY, full cycle exit 0, RELEASE ERROR +1.4 ms.
+  - `throw_lab_flip_slow.yaml`: READY, full cycle exit 0, RELEASE ERROR +0.7 ms.
+  - A recorder on `/joint_states` (500 Hz), every sample through the 3D envelope: highest point actually reached **1.479 m** (ball, flip → windup; planned 1.486 m incl. the 7 mm sampling margin), the base did not turn (pan 4.4500 the whole cycle). Both flip passes: elbow 0.0000, lift −1.2000, joint speed < 0.002 rad/s, so the arm really stops there.
   - (Earlier versions: stand READY +0.8 / +1.1 ms; vertical candle +1.2 / +0.7 ms.)
 
 **Pick strategy: stand vs low flip, with the ceiling limit** (20° design, `--pick-strategy compare`, `docs/pick_strategy_compare.png`). Heights from the 3D envelope (link housings, Hand-E, ball), along every move, interpolated; footprint = top view of everything the arm sweeps.
@@ -237,7 +237,7 @@ What it does (the math is explained in the comments, for the report):
 | Pick | `[4.4500, 0.1320, -1.0262, -0.5518, 4.7100, 3.0892]`, ball 0.40 m further out and 0.26 m up on a stand | unchanged: ball on the table |
 | Highest point of the cycle (limit 1.55 m) | **1.327 m** (ball, release → follow) | 1.486 m (ball, flip → windup) |
 | Lowest forearm/wrist housing | **0.033 m** (forearm/elbow, pick → windup) | 0.143 m (wrist 3, leaving the pick); 0.23 m and more away from the pick |
-| Swept footprint (top view) | 0.35 m² | 0.69 m² (the flip turns the pan by 45°) |
+| Swept footprint (top view) | 0.35 m² | 0.34 m² (no base turn; with a 45° turn it was 0.69 m²) |
 | Cycle time | 14.6 s | 18.5 s (**+3.9 s**: two extra rest-to-rest stops) |
 | Transfer peaks (limit 1.0 rad/s) | ≤ 0.94 rad/s | ≤ 0.99 rad/s |
 | Swing peak | 1.81 rad/s | 1.83 rad/s |
@@ -247,7 +247,7 @@ What it does (the math is explained in the comments, for the report):
 - **Table clearance.** The stand pick brings the forearm/elbow housing within 3 cm of the table, at the edge of what the model can promise. The flip keeps forearm..ball ≥ 0.23 m above the table everywhere except at the pick itself.
 - **No stand, same pick.** It keeps the pick that already ran on the real robot.
 - **Ceiling.** Both fit under 1.55 m; the flip with 6 cm to spare (26 cm under the ceiling), the stand with 22 cm.
-- **What it costs:** 3.9 s longer cycles, twice the floor area, and the pan turns 45° toward the side that `pick.flip.pan_range` allows: set that from the real cell.
+- **What it costs:** 3.9 s longer cycles (two extra stops per cycle). No extra floor area: the base does not turn.
 
 ### The flip stop
 `poses.flip` is optional in every throw_node params file. Without it, nothing changes: pick → windup uses `timing.to_windup`, and follow → pick uses `timing.to_pick`. With it, both transfers stop at the flip pose:
@@ -261,7 +261,8 @@ What it does (the math is explained in the comments, for the report):
 - `timing.to_pick` is only used for the first move, from wherever the arm stands to pick.
 - `check_throw` and throw_node check every leg separately: peak speed (1.5 × distance / time), turns of more than 180°, and the cell limits. `check_throw` prints the flip pose and all six moves.
 - The point of the stop: the elbow changes sign (elbow-up pick, elbow-down swing) while the arm is stretched (elbow 0), away from the table and under the ceiling.
-- The flip in `throw_lab_fast.yaml`: `[5.24, -1.20, 0.0, -0.68, 4.71, 3.0892]` = pan +45° from the pick, stretched arm tilted 21° from vertical (69° above horizontal), gripper pointing 72° downwards, slightly sideways. The wrist_1 axis is then 1.28 m up (vertical candle: 1.37 m, with the hand pointing up on top of it). Legs 3.5 / 4.0 / 1.5 / 3.5 s.
+- The flip in `throw_lab_fast.yaml`: `[4.45, -1.20, 0.0, -0.68, 4.71, 3.0892]` = same pan as the pick (no base turn), stretched arm tilted 21° from vertical (69° above horizontal), gripper pointing 72° downwards, slightly sideways. The wrist_1 axis is then 1.28 m up (vertical candle: 1.37 m, with the hand pointing up on top of it). Legs 3.5 / 4.0 / 1.5 / 3.5 s.
+- **Why the base doesn't turn:** shoulder_pan turns the whole arm about the vertical axis, so it never changes a height. A turn could only move the stretched arm away from something at the side. Every side of the cell is free (2026-12-17), so the designer keeps the pick's pan. (An earlier version turned +45° because of a made-up placeholder range: same heights, same leg times, twice the floor area.)
 - `poses.candle` (the old name) is refused with a message, so an old file can't silently skip the stop.
 
 ### Cell limits (ceiling and pan range)
@@ -270,7 +271,7 @@ Every throw_node params file has a `safety` block (required, no defaults):
 | Parameter | `throw_lab*.yaml` | `throw_sim.yaml` | Meaning |
 |---|---|---|---|
 | `safety.max_height` | 1.55 | 1.55 | Highest allowed point above the robot base [m]: ceiling 1.75 m − 0.20 m margin |
-| `safety.pan_range` | [3.66, 6.02] **placeholder** | [−6.2832, 6.2832] | Allowed shoulder_pan [rad]: pick pan −45°..+90°. **Set it from the real cell layout.** |
+| `safety.pan_range` | [2.88, 6.02] | [−6.2832, 6.2832] | Allowed shoulder_pan [rad]. Every side of the cell is free, so this is a guard: pick pan ±90°. The throw needs only 4.44..4.45; a pose one turn off or an unexpected start pose is refused instead of swinging the base around. |
 | `safety.ball_radius` | 0.025 | 0.025 | Ball radius [m], default 0.025 |
 
 How it is checked (`throw_robot/arm_geometry.py`):
@@ -295,7 +296,7 @@ How it is checked (`throw_robot/arm_geometry.py`):
 
 `throw_lab.yaml` (gentle toss): 1.226 / 1.376 / 1.376 / 1.340 m. `throw_sim.yaml`: ≤ 0.990 m.
 
-**First real run with the flip** (only with the lab supervisor, slider low, no ball first; set `safety.pan_range` and `pick.flip.pan_range` from the cell first):
+**First real run with the flip** (only with the lab supervisor, slider low, no ball first):
 ```bash
 ros2 run throw_robot check_throw --ros-args --params-file \
   $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab_flip_slow.yaml -p arm.allow_real_robot:=true
@@ -303,7 +304,7 @@ ros2 run throw_robot throw_node --ros-args --params-file \
   $(ros2 pkg prefix throw_robot)/share/throw_robot/config/throw_lab_flip_slow.yaml -p arm.allow_real_robot:=true
 ```
 - The slow version has the same poses as `throw_lab_fast.yaml` and stays within `throw_lab.yaml`'s 1.0 rad/s.
-- The flip turns the base 45° toward pan 5.24 rad: that side must be free (people, walls, equipment).
+- The base does not turn; the stretched arm reaches up and over the area in front of the robot at the flip.
 - Only then, with the supervisor's OK on 1.9 rad/s: `throw_lab_fast.yaml` at a 100 % slider.
 
 **Short throws, elbow kept up** (`--branch positive`, the current pick, hardware speed limits): 0.6 m of flight is feasible; 1.0 m is not.

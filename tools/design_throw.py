@@ -1295,9 +1295,11 @@ def write_params(ctx, d, path, slow=False):
     ]
     if d.get('flip') is not None:
         hi = max(ctx['geometry'].extremes(S)['high'] for _, S in cycle_moves(ctx, d))
+        turn = math.degrees(d['flip'][0] - ctx['q_ref'][0])
+        where = (f"pan {turn:+.0f} deg from the pick: check that direction is free" if abs(turn) >= 0.5
+                 else "same pan as the pick: no base turn")
         header.append(f"# Pick = the current elbow-up pick; the transfers stop at poses.flip (stretched arm, tilted, "
-                      f"pan {math.degrees(d['flip'][0] - ctx['q_ref'][0]):+.0f} deg from the pick: check that "
-                      f"direction is free) where the elbow changes sign.")
+                      f"{where}) where the elbow changes sign.")
         header.append(f"# Highest point of the whole cycle {hi:.3f} m <= safety.max_height {ctx['max_height']} m "
                       f"(checked again by check_throw / throw_node).")
     if ctx['pick_changed']:
