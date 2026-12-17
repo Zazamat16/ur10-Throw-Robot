@@ -76,20 +76,68 @@ def stamp_sec(stamp):
     return stamp.sec + stamp.nanosec * 1e-9
 
 
+class SwingPlan:
+    """The planned windup -> release segment of ONE joint: the cubic Hermite spline the trajectory controller
+    follows between the windup point (at rest) and the release point (velocity v), duration T.
+
+        q(tau) = h00 * windup + h01 * release + h11 * T * v,   s = tau / T,
+        h00 = 2s^3 - 3s^2 + 1,  h01 = -2s^3 + 3s^2,  h11 = s^3 - s^2     (h10 * 0: starts at rest)
+
+    check_config refuses swings that overshoot (|v| T > 3 * distance), so q is monotonic on [0, T] and the planned
+    time of any position can be found by bisection (time_at)."""
+
+    def __init__(self, windup, release, velocity, duration):
+        self.w, self.r, self.v, self.T = windup, release, velocity, duration
+
+    def position(self, tau):
+        s = min(max(tau / self.T, 0.0), 1.0)
+        return ((2 * s**3 - 3 * s**2 + 1) * self.w + (-2 * s**3 + 3 * s**2) * self.r
+                + (s**3 - s**2) * self.T * self.v)
+
+    def velocity(self, tau):
+        s = min(max(tau / self.T, 0.0), 1.0)
+        return ((6 * s**2 - 6 * s) * self.w + (-6 * s**2 + 6 * s) * self.r) / self.T + (3 * s**2 - 2 * s) * self.v
+
+    def time_at(self, pos):
+        """Planned time (0..T) at which the joint passes pos (clamped to the segment)."""
+        sign = 1.0 if self.r >= self.w else -1.0
+        lo, hi = 0.0, self.T
+        for _ in range(50):                 # 2^-50 * T: far below a microsecond
+            mid = 0.5 * (lo + hi)
+            if sign * (self.position(mid) - pos) < 0.0:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+
 class ReleasePredictor:
     """Decide from /joint_states samples of the trigger joint WHEN to send 'open'.
 
     Plain Python (no ROS) so it can be unit-tested. Times are seconds on the stamp clock.
-    Open point = where the joint is `latency` seconds before it reaches the release pose,
-    i.e. release - v_measured * latency (v from the message, so it also fits a slowed-down arm).
+    The gripper needs `latency` seconds from 'open' to moving fingers, so 'open' must go out `latency` seconds
+    BEFORE the arm reaches the release pose.
+
+    With a plan (SwingPlan, what throw_node uses): the measured position gives the planned time tau on the
+    spline, and measured speed / planned speed at tau gives the controller's speed scaling sc (pendant slider;
+    the scaled_joint_trajectory_controller runs the trajectory clock at sc times real time). The arm then needs
+    (T - tau) / sc real seconds to the release, so 'open' goes out when tau reaches T - sc * latency. This uses
+    the planned position, velocity AND acceleration (the whole spline), so an arm that is still speeding up
+    is handled exactly; at 100 % slider the open point is the planned position at T - latency.
+
+    Without a plan (old behaviour, kept for the tests): the arm is assumed to keep its current speed for
+    `latency` seconds, i.e. open at release - v_measured * latency. On an accelerating swing that opens LATE
+    (mock 2026-12-17, 20 deg design, latency 0.25 s: +28.8 ms).
     """
 
-    def __init__(self, release, arm_threshold, direction, latency, period=0.002):
+    def __init__(self, release, arm_threshold, direction, latency, period=0.002, plan=None):
         self.release = release              # release pose of the trigger joint (rad)
         self.arm_threshold = arm_threshold  # must first be seen on the windup side of this
         self.direction = direction          # +1 / -1: direction of the swing
         self.latency = latency
         self.period = period                # expected time between messages, learned (average)
+        self.plan = plan                    # SwingPlan of the trigger joint, or None
+        self.scaling = None                 # last speed-scaling estimate (for the log)
         self.armed = False
         self.done = False
         self.last = None                    # (stamp, position) of the previous sample
@@ -115,6 +163,8 @@ class ReleasePredictor:
             self.armed = self.direction * (pos - self.arm_threshold) < 0.0
             return None
         speed = self.direction * vel                                  # > 0: moving towards release
+        if self.plan is not None:
+            return self._update_planned(stamp, pos, speed, now)
         to_open = self.direction * (self.release - pos) - max(speed, 0.0) * self.latency
         if to_open <= 0.0:
             self.done = True
@@ -122,6 +172,28 @@ class ReleasePredictor:
         if speed <= 1e-6:
             return None
         t_open = stamp + to_open / speed
+        horizon = self.period + (max(0.0, now - stamp) if now is not None else 0.0)
+        if t_open <= stamp + horizon:
+            self.done = True
+            return t_open, True
+        return None
+
+
+    def _update_planned(self, stamp, pos, speed, now):
+        plan = self.plan
+        tau = plan.time_at(pos)
+        planned_speed = self.direction * plan.velocity(tau)
+        # speed scaling: 1.0 = full speed. The controller never runs faster than planned -> clamp to 1; near
+        # the windup (planned speed ~0) the ratio means nothing -> assume full speed (the open point is far away)
+        sc = min(max(speed / planned_speed, 0.01), 1.0) if planned_speed > 1e-3 else 1.0
+        self.scaling = sc
+        tau_open = plan.T - sc * self.latency          # planned time at which 'open' must go out
+        if tau >= tau_open:
+            self.done = True
+            return stamp, False
+        if speed <= 1e-6:
+            return None
+        t_open = stamp + (tau_open - tau) / sc
         horizon = self.period + (max(0.0, now - stamp) if now is not None else 0.0)
         if t_open <= stamp + horizon:
             self.done = True
@@ -292,10 +364,13 @@ class ThrowConfig(Node):
         if abs(travel) < 0.05:
             errors.append(f'{TRIGGER_JOINT} must move during the swing (it triggers the release)')
         self.direction = 1.0 if travel > 0 else -1.0
-        self.trigger = r[i] - self.release_vel[i] * self.latency
-        if abs(self.release_vel[i] * self.latency) >= abs(travel):
-            errors.append(f'gripper.latency {self.latency} s too large: trigger {self.trigger:+.3f} rad '
-                          f'would lie before the windup pose')
+        # Open point at 100 % speed = where the PLANNED spline is `latency` s before the release (not
+        # release - v * latency: the arm is usually still accelerating, that would open late).
+        self.trigger_plan = SwingPlan(w[i], r[i], self.release_vel[i], t_swing)
+        self.trigger = self.trigger_plan.position(t_swing - self.latency)
+        if self.latency >= t_swing:
+            errors.append(f'gripper.latency {self.latency} s too large: must be shorter than timing.swing '
+                          f'({t_swing} s), the open point would lie before the windup pose')
 
         if errors:
             raise Abort('bad config:\n  ' + '\n  '.join(errors))
@@ -439,6 +514,8 @@ class ThrowNode(ThrowConfig):
             msg += (f'\n         predicted open time t={st["t_predicted"] - st["t0"]:.4f} s '
                     f'(send - predicted = {(st["t_send"] - st["t_predicted"]) * 1000:+.2f} ms), '
                     f'from sample {TRIGGER_JOINT}={st["sample"][1]:+.4f} rad at {st["sample"][2] or 0:+.3f} rad/s')
+            if st['predictor'].scaling is not None:
+                msg += f', speed scaling {st["predictor"].scaling:.2f}'
         msg += (f'\n         {TRIGGER_JOINT} at send: {p_now:+.4f} rad (last sample {p:+.4f}, '
                 f'{(st["t_send"] - stamp) * 1000:.1f} ms old)')
         self.log.info(msg)
@@ -536,7 +613,8 @@ class ThrowNode(ThrowConfig):
         i = JOINTS.index(TRIGGER_JOINT)
         st = {'mode': self.trigger_mode, 'open_future': None, 'trace': [], 'feedbacks': 0,
               'armed': False, 'timer': None,
-              'predictor': ReleasePredictor(r[i], self.trigger, self.direction, self.latency)}
+              'predictor': ReleasePredictor(r[i], self.trigger, self.direction, self.latency,
+                                            plan=self.trigger_plan)}
 
         def on_feedback(msg):                   # only used with release.trigger: feedback
             st['feedbacks'] += 1

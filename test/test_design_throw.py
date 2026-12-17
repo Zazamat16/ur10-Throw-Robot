@@ -33,6 +33,13 @@ def context(**changes):
     return dt.make_context(cfg, os.path.dirname(CONFIG)), cfg
 
 
+def narrow(cfg):
+    """Search only the window where the documented 20-30 deg elbow-down designs lie (speed)."""
+    cfg['search']['shoulder_lift'] = [-0.8, -0.2, 0.05]
+    cfg['search']['elbow'] = [-2.2, -1.4, 0.05]
+    return cfg
+
+
 def test_fk_zero_pose_matches_ur_values():
     # All joints 0: tool0 at (a2 + a3, -(d4 + d6), d1 - d5) = the value Universal Robots documents
     p = dt.Arm(tcp_offset=0.0).tcp(np.zeros(6))
@@ -209,13 +216,69 @@ def test_pick_in_the_other_elbow_branch_keeps_ball_point_and_gripper_orientation
     assert dt.planar_ik(arm, plane, PICK, (s + 3.0, z), 'negative') is None     # out of reach
 
 
-def test_elbow_down_pick_needs_a_stand():
-    # Documented result (2026-12-17): at the current ball position the elbow-down arm would put its elbow below
-    # the table; the tool raises the ball (stand) until it is clear: 0.40 m with min_height 0.10 m.
+def test_elbow_down_pick_needs_a_stand_that_the_arm_clears():
+    # Documented result (2026-12-17): at the current ball position the elbow-down arm would put its elbow into
+    # the table. Raising the ball straight up (0.40 m) is NOT enough: the stand column under the ball would then
+    # go through the elbow / upper arm. The tool also moves the ball along the throw: 0.26 m higher and 0.40 m
+    # further out, elbow bent >= pick.min_elbow_bend.
     ctx, _ = context()
-    assert ctx['branch'] == 'negative' and ctx['pick_changed']
-    assert ctx['pick_raise'] == pytest.approx(0.40, abs=0.021)
+    assert ctx['branch'] == 'negative' and ctx['pick_changed'] and ctx['strategy'] == 'stand'
+    assert ctx['pick_raise'] == pytest.approx(0.26, abs=0.021)
+    assert abs(ctx['q_ref'][dt.ELBOW]) >= ctx['min_elbow_bend']
+    assert ctx['stand'] is not None
     assert dt.pose_problem(ctx, ctx['q_ref'], no_height=('tcp',)) is None
+    # the first (2026-12-17 morning) stand pick: ball 0.40 m straight up -> the arm hits the stand
+    s, z = ctx['plane'].sz(ctx['arm'].tcp(PICK))
+    old = dt.planar_ik(ctx['arm'], ctx['plane'], PICK, (s, z + 0.40), 'negative')
+    ctx['stand'] = (s, z + 0.40)
+    assert 'stand' in dt.pose_problem(ctx, old, no_height=('tcp',))
+
+
+def test_closed_form_ik_matches_forward_kinematics_with_calibration_file():
+    if not os.path.exists(UR_KINEMATICS):
+        pytest.skip('ur_description not installed')
+    for arm in (dt.Arm(0.157), dt.Arm(0.157, UR_KINEMATICS)):
+        plane = dt.Plane(arm, PICK)
+        s, z = plane.sz(arm.tcp(PICK))
+        for branch in ('negative', 'positive'):
+            for target in ((s, z), (s + 0.3, z + 0.3), (s - 0.2, z + 0.5)):
+                q = dt.planar_ik(arm, plane, PICK, target, branch)
+                assert q is not None and q[dt.ELBOW] * dt.branch_sign(branch) > 0
+                assert plane.sz(arm.tcp(q)) == pytest.approx(target, abs=1e-6)
+    # the elbow-up solution at the reference ball point is the reference pick itself
+    arm = dt.Arm(0.157)
+    plane = dt.Plane(arm, PICK)
+    assert dt.planar_ik(arm, plane, PICK, plane.sz(arm.tcp(PICK)), 'positive') == pytest.approx(PICK, abs=1e-9)
+
+
+def test_candle_strategy_keeps_the_pick_and_flips_through_the_candle():
+    ctx, cfg = context(**{'pick.strategy': 'candle', 'release.angle_deg': 20.0})
+    assert ctx['strategy'] == 'candle' and not ctx['pick_changed']      # elbow-up pick on the table kept
+    d = dt.search(ctx, narrow(cfg))[0][0]
+    assert d['release'][dt.ELBOW] < 0 < ctx['q_ref'][dt.ELBOW]          # flips every cycle ...
+    assert d['candle'][1] == pytest.approx(-math.pi / 2, abs=1e-4) and d['candle'][2] == 0.0   # ... through the candle
+    names = [leg[0] for leg in d['legs']]
+    assert names == ['pick -> candle', 'candle -> windup', 'follow -> candle', 'candle -> pick']
+    assert d['to_windup'] == pytest.approx(d['legs'][0][3] + d['legs'][1][3])
+    vmax = ctx['reference']['arm']['max_joint_velocity']
+    for _, a, b, t in d['legs']:
+        assert 1.5 * np.max(np.abs(b - a)) / t <= vmax + 1e-9                # every leg slow enough
+        assert dt.path_problem(ctx, a, b, no_height=('tcp',)) is None
+
+
+def test_candle_vs_stand_clearance_and_cycle_time():
+    # Documented comparison (2026-12-17, 20 deg): the candle keeps the arm far higher above the table but
+    # costs cycle time and swept area
+    m = {}
+    for strategy in ('stand', 'candle'):
+        ctx, cfg = context(**{'pick.strategy': strategy, 'release.angle_deg': 20.0})
+        d = dt.search(ctx, narrow(cfg))[0][0]
+        m[strategy] = dt.cycle_metrics(ctx, d)
+    assert m['candle']['low'][0] > m['stand']['low'][0] + 0.1
+    assert m['candle']['cycle'] > m['stand']['cycle']
+    assert m['candle']['area'] > m['stand']['area']
+    for strategy in m:
+        assert all(v <= 1.0 + 1e-9 for _, _, v, _, _ in m[strategy]['legs'])
 
 
 @pytest.mark.parametrize('k_w,k_f', [(1.5, 2.0), (2.0, 2.0), (3.0, 1.5), (1.5, 3.0)])
@@ -275,7 +338,7 @@ def test_flatter_release_is_less_sensitive_to_gripper_jitter():
     spreads = []
     for ang in (20.0, 30.0):
         ctx, cfg = context(**{'release.angle_deg': ang})
-        d = dt.search(ctx, cfg)[0][0]
+        d = dt.search(ctx, narrow(cfg))[0][0]
         spreads.append(dt.spread(ctx, d, 0.05))
     assert spreads[0] < spreads[1]
 

@@ -21,7 +21,7 @@ throw_node:
       joint: robotiq_hande_left_finger_joint
       open_position: 0.025
       closed_position: 0.0
-      latency: 0.0             # s; measured ~0.25 (open, 10 Hz, 5 pairs): set after measuring 20 pairs
+      latency: 0.0             # s; PRELIMINARY real: ~0.25 (mean of 5 opens, 10 Hz, 2026-12-16): measure 20 pairs first
       timeout: 5.0             # s, abort if a gripper command gets no result (e.g. controller inactive)
 
     release:

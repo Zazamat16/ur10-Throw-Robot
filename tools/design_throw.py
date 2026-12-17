@@ -27,9 +27,13 @@ Model limits (state them in the report):
     the gripper opens (the fingers' opening time is treated as part of gripper.latency);
   * the robot follows the planned trajectory exactly AND at 100 % speed: the scaled_joint_trajectory_controller
     slows the whole trajectory down with the pendant slider, so every velocity is multiplied by the slider value;
-  * gripper jitter = the opening delay varies by up to +-half a gripper control cycle around its mean (the mean
-    is compensated by gripper.latency): +-50 ms at 10 Hz, +-10 ms at 50 Hz (measured on the real gripper at
-    10 Hz: 207-323 ms, i.e. about +-58 ms);
+  * gripper timing (keep MOCK, REAL and MODEL apart):
+      MODEL (assumption) for the jitter: the opening delay varies uniformly by +-half a gripper control cycle
+        around its mean (the mean is compensated by gripper.latency): +-50 ms at 10 Hz, +-10 ms at 50 Hz.
+        Basis: the MOCK gripper (measure_gripper_latency.py, 20 pairs, 2026-12-15): delay = 1..2 cycles,
+        10 Hz 102-198 ms, 50 Hz 21-40 ms. The real gripper's jitter has NOT been measured properly yet.
+      gripper_latency 0.25 s = PRELIMINARY REAL value: mean of only 5 opens at 10 Hz (2026-12-16, 207-323 ms);
+        re-measure with -n 20 or more before trusting it;
   * nominal UR10e DH parameters unless tool.kinematics_file gives this robot's calibration;
   * the only obstacles it knows are the base plane (min_height), a wall behind the robot (max_behind) and the
     upper arm (min_self_distance): NOT the real cell. The simulation and a slow real run stay mandatory.
@@ -219,53 +223,89 @@ def wrap_near(x, ref):
 
 def planar_ik(arm, plane, q_ref, tcp_sz, branch):
     """Joint values with pan / wrist_2 / wrist_3 and the gripper orientation of q_ref whose ball point lies at
-    tcp_sz (plane coordinates), elbow in the given branch. None if out of reach."""
+    tcp_sz (plane coordinates), elbow in the given branch. None if out of reach.
+
+    Closed form (law of cosines) for the two-link arm shoulder -> elbow -> wrist_1 in the plane:
+        r = |W - S|,  cos(gamma) = (r^2 - L1^2 - L2^2) / (2 L1 L2),  gamma = +-acos(...)   (the two branches)
+        phi1 = atan2(W - S) - atan2(L2 sin(gamma), L1 + L2 cos(gamma))     (direction of the upper arm)
+    The link lengths L1, L2 and how the link directions depend on the joint angles (direction = k * angle + c)
+    are read from the forward kinematics, so a calibration file works too. The result is checked with the
+    forward kinematics (Newton polish if a calibrated chain is not exactly planar)."""
     sign = branch_sign(branch)
     q_ref = np.asarray(q_ref, dtype=float)
     total = q_ref[1] + q_ref[2] + q_ref[3]
 
-    def wrist(q):
-        return np.array(plane.sz(arm.frames(q)[0][3][:3, 3]))
+    def joints(q):                     # in-plane points of the lift, elbow and wrist_1 axes
+        f = arm.frames(q)[0]
+        return [np.array(plane.sz(f[k][:3, 3])) for k in (1, 2, 3)]
 
-    w_target = wrist(q_ref) + np.subtract(tcp_sz, plane.sz(arm.tcp(q_ref)))
-    for lift0 in np.linspace(-math.pi, math.pi, 9):
-        for elbow0 in (0.5, 1.2, 2.0, 2.8):
-            q = q_ref.copy()
-            q[1], q[2] = lift0, sign * elbow0
-            for _ in range(60):
-                r = wrist(q) - w_target
-                if np.linalg.norm(r) < 1e-11:
-                    break
-                jac = np.zeros((2, 2))
-                for c, k in enumerate((1, 2)):
-                    h = np.zeros(6)
-                    h[k] = 1e-7
-                    jac[:, c] = (wrist(q + h) - wrist(q - h)) / 2e-7
-                step = np.linalg.lstsq(jac, -r, rcond=None)[0]
-                q[1:3] += np.clip(step, -0.3, 0.3)
-            q[2] = math.remainder(q[2], 2 * math.pi)      # elbow in [-pi, pi]: the sign is the branch
-            if np.linalg.norm(wrist(q) - w_target) < 1e-9 and q[2] * sign > 0.02:
-                q[1] = wrap_near(q[1], q_ref[1])
-                q[3] = wrap_near(total - q[1] - q[2], q_ref[3])
-                if np.linalg.norm(np.subtract(plane.sz(arm.tcp(q)), tcp_sz)) < 1e-6:
-                    return q
+    def angle(v):
+        return math.atan2(v[1], v[0])
+
+    S, E, W = joints(q_ref)
+    L1, L2 = np.linalg.norm(E - S), np.linalg.norm(W - E)
+    q2 = q_ref.copy()
+    q2[1] += 0.1
+    S2, E2, W2 = joints(q2)
+    k = 1.0 if math.remainder(angle(E2 - S2) - angle(E - S), 2 * math.pi) > 0 else -1.0
+    c1 = angle(E - S) - k * q_ref[1]
+    c2 = angle(W - E) - k * (q_ref[1] + q_ref[2])
+    w_target = W + np.subtract(tcp_sz, plane.sz(arm.tcp(q_ref)))   # W - tcp is fixed for a fixed orientation
+    d = w_target - S
+    r = float(np.linalg.norm(d))
+    cos_g = (r * r - L1 * L1 - L2 * L2) / (2 * L1 * L2)
+    if abs(cos_g) > 1.0:
+        return None
+    for gamma in (math.acos(cos_g), -math.acos(cos_g)):
+        phi1 = angle(d) - math.atan2(L2 * math.sin(gamma), L1 + L2 * math.cos(gamma))
+        q = q_ref.copy()
+        q[1] = (phi1 - c1) / k
+        q[2] = ((phi1 + gamma - c2) / k) - q[1]
+        q[2] = math.remainder(q[2], 2 * math.pi)        # elbow in [-pi, pi]: the sign is the branch
+        if q[2] * sign <= 0.02:
+            continue
+        for _ in range(20):                               # polish (exact chains: already done)
+            r_err = np.array(plane.sz(arm.frames(q)[0][3][:3, 3])) - w_target
+            if np.linalg.norm(r_err) < 1e-10:
+                break
+            jac = np.zeros((2, 2))
+            for c, kk in enumerate((1, 2)):
+                h = np.zeros(6)
+                h[kk] = 1e-7
+                jac[:, c] = (np.array(plane.sz(arm.frames(q + h)[0][3][:3, 3]))
+                             - np.array(plane.sz(arm.frames(q - h)[0][3][:3, 3]))) / 2e-7
+            q[1:3] -= np.linalg.lstsq(jac, r_err, rcond=None)[0]
+        q[1] = wrap_near(q[1], q_ref[1])
+        q[3] = wrap_near(total - q[1] - q[2], q_ref[3])
+        if np.linalg.norm(np.subtract(plane.sz(arm.tcp(q)), tcp_sz)) < 1e-6 and q[2] * sign > 0.02:
+            return q
     return None
 
 
-def choose_pick(ctx, branch, raise_spec):
+def choose_pick(ctx, branch, raise_spec, shift_spec=(0.0, 0.0, 0.05)):
     """Pick pose in the requested elbow branch. Same ball point as the reference pick if possible; else the
-    lowest ball position raised straight up (a ball stand) at which the elbow stays clear. Returns
+    lowest ball position raised on a stand (and, if needed, moved along the throw: pick.shift) at which the arm
+    stays clear of the table AND of the stand column below the ball (pick.stand_half_width), with the elbow bent
+    at least pick.min_elbow_bend (a nearly stretched arm at the edge of its reach leaves no margin). Returns
     (pick, raise_m, note)."""
     ref = ctx['q_ref_original']
     if branch_sign(branch) == 0.0 or ref[ELBOW] * branch_sign(branch) > 0:
         return ref.copy(), 0.0, 'reference pick (already in this branch)'
     s, z = ctx['plane'].sz(ctx['arm'].tcp(ref))
     lo, hi, step = (float(x) for x in raise_spec)
+    s_lo, s_hi, s_step = (float(x) for x in shift_spec)
+    shifts = sorted(np.arange(s_lo, s_hi + s_step / 2, s_step), key=abs)       # prefer the original spot
     for dz in np.arange(lo, hi + step / 2, step):
-        q = planar_ik(ctx['arm'], ctx['plane'], ref, (s, z + dz), branch)
-        if q is not None and pose_problem(ctx, q, no_height=('tcp',)) is None:
-            return q, float(dz), ('same ball point, other elbow branch' if dz < 1e-9 else
-                                  f'ball {dz:.2f} m higher than the reference pick (stand)')
+        for ds in shifts:
+            q = planar_ik(ctx['arm'], ctx['plane'], ref, (s + ds, z + dz), branch)
+            if q is None or abs(q[ELBOW]) < ctx['min_elbow_bend']:     # nearly stretched: no margin, avoid
+                continue
+            ctx['stand'] = (s + ds, z + dz) if dz > 1e-9 else None
+            if pose_problem(ctx, q, no_height=('tcp',)) is None:
+                where = 'same ball point' if abs(ds) < 1e-9 else f'ball moved {ds:+.2f} m along the throw'
+                return q, float(dz), (f'{where}, other elbow branch' if dz < 1e-9 else
+                                      f'{where}, {dz:.2f} m higher on a stand')
+            ctx['stand'] = None
     return None, None, f'no {branch}-elbow pick up to {hi:.2f} m above the reference ball position'
 
 
@@ -405,6 +445,19 @@ def pose_problem(ctx, q, no_height=()):
             return f'{name} below min_height'
         if s < -lim['max_behind']:
             return f'{name} more than max_behind behind the base'
+    # the ball stand (elbow-down pick): a column from the table up to the ball, pick.stand_half_width wide (in the
+    # plane). The whole arm from the shoulder to tool0 (links sampled every ~2 cm, drawn LINK_RADIUS thick) must
+    # stay clear of it; only the gripper (tool0 -> ball point) reaches down onto the ball.
+    stand = ctx.get('stand')
+    if stand is not None:
+        s_b, z_top = stand
+        chain = ['shoulder', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3', 'tool0']
+        xy = [np.array(ctx['plane'].sz(pts[n])) for n in chain]
+        for name, a, b in zip(chain[1:], xy, xy[1:]):
+            for t in np.linspace(0.0, 1.0, max(2, int(np.linalg.norm(b - a) / 0.02) + 1)):
+                s, z = a + t * (b - a)
+                if abs(s - s_b) < ctx['stand_half_width'] + LINK_RADIUS and z < z_top + LINK_RADIUS:
+                    return f'arm (link to {name}) hits the ball stand'
     # in-plane distance of the wrists/tool from the upper arm segment shoulder -> elbow
     a = np.array(ctx['plane'].sz(pts['shoulder']))
     b = np.array(ctx['plane'].sz(pts['elbow']))
@@ -459,7 +512,8 @@ def choose_time(ctx, q_release, qd6, segment):
 # Opening dt early (dt < 0) releases the ball from the windup spline, dt late from the follow spline (section 6).
 # The ball then flies from FK(q(dt)) with J(q(dt)) qdot(dt). We report the landing error (+ = too far) for
 # +-10, +-25, +-50 ms and +-5 % release speed, and the SPREAD = max - min landing error over a whole jitter window
-# [-J, +J] (the gripper opens somewhere in it). J = half a gripper control cycle: 50 ms at 10 Hz, 10 ms at 50 Hz.
+# [-J, +J] (the gripper opens somewhere in it). J = half a gripper control cycle: 50 ms at 10 Hz, 10 ms at 50 Hz
+# (a MODEL taken from the mock gripper, see the docstring; not measured on the real gripper).
 #
 # Why the spread depends on the angle and on the swing profile (first order; sensitivity() checks it numerically):
 # a free ball's landing point R does not change along its own flight path: moving the release point by v dt
@@ -523,12 +577,16 @@ def spread(ctx, d, window, samples=21):
     return max(errors) - min(errors)
 
 
-# throw_node's release trigger compensates the gripper latency L assuming CONSTANT speed: it sends "open" when
+# throw_node's OLD release trigger (until 2026-12-17) compensated the gripper latency L assuming CONSTANT speed:
+# it sent "open" when
 #     q_lift(t) + qdot_lift(t) * L  reaches  q_lift(release)
 # (q, qdot measured on /joint_states). But the arm is still ACCELERATING during the last L seconds of the swing,
-# so it covers that distance in less than L: the gripper opens LATE by a fixed amount. That offset is
-# systematic (same every throw at 100 % slider), unlike the jitter. Mock check 2026-12-17 (20 deg design,
-# L = 0.25 s): predicted +28.1 ms, throw_node measured RELEASE ERROR +28.78 ms (+ the usual ~0.7 ms timer delay).
+# so it covers that distance in less than L: the gripper opened LATE by a fixed amount (systematic, same every
+# throw), unlike the jitter. Mock check 2026-12-17 (20 deg design, L = 0.25 s): predicted +28.1 ms, throw_node
+# measured RELEASE ERROR +28.78 ms (+ the usual ~0.7 ms timer delay).
+# FIXED 2026-12-17: throw_node now triggers on its PLANNED spline (SwingPlan / ReleasePredictor in throw_node.py:
+# open when the trajectory time reaches T - scaling * L); mock RELEASE ERROR after the fix +0.3 / +2.0 ms.
+# This function stays to show what the old trigger would have done (report + tests).
 def node_trigger_offset(ctx, d):
     """Seconds the gripper opens after the planned release with throw_node's constant-speed latency
     compensation (+ = late). 0 without latency."""
@@ -632,22 +690,34 @@ def complete_design(ctx, d):
     peak = float(np.max(np.abs(d['qd'])))
     d.update(T=T, Tf=Tf, windup=w, follow=f, accel=max(fw * peak / T, ff * peak / Tf))
     # Transfer moves pick -> windup and follow -> pick (rest-to-rest, peak speed 1.5 * distance / time): must be
-    # clear too, and slow enough for throw_node's arm.max_joint_velocity of the reference params.
-    pick = ctx['q_ref']
-    for name, a, b in (('pick -> windup', pick, w), ('follow -> pick', f, pick)):
-        why = path_problem(ctx, a, b, no_height=('tcp',))
-        if why:
-            d['problem'] = f'{name}: {why}'
-            return d
+    # clear too, and slow enough for throw_node's arm.max_joint_velocity of the reference params. With the
+    # candle strategy each transfer is two rest-to-rest legs through the candle pose (section 10).
+    pick, via = ctx['q_ref'], candle_pose(ctx, w)
+    if via is None:
+        routes = (('to_windup', [('pick -> windup', pick, w)]), ('to_pick', [('follow -> pick', f, pick)]))
+    else:
+        d['candle'] = via
+        routes = (('to_windup', [('pick -> candle', pick, via), ('candle -> windup', via, w)]),
+                  ('to_pick', [('follow -> candle', f, via), ('candle -> pick', via, pick)]))
     vmax = float(ctx['reference'].get('arm', {}).get('max_joint_velocity', 1.0))
     timing = ctx['reference']['timing']
-
-    def transfer_time(a, b, current):
-        needed = 1.5 * float(np.max(np.abs(np.asarray(b) - np.asarray(a)))) / vmax
-        return max(float(current), math.ceil(needed * 2) / 2)          # round up to 0.5 s
-
-    d['to_windup'] = transfer_time(pick, w, timing['to_windup'])
-    d['to_pick'] = transfer_time(f, pick, timing['to_pick'])
+    d['legs'] = []
+    for key, legs in routes:
+        total = 0.0
+        for name, a, b in legs:
+            # the ball point may be low only on legs that start or end at the pick (it is at the table there)
+            why = path_problem(ctx, a, b, no_height=('tcp',) if 'pick' in name else ())
+            if why:
+                d['problem'] = f'{name}: {why}'
+                return d
+            needed = 1.5 * float(np.max(np.abs(np.asarray(b) - np.asarray(a)))) / vmax
+            t = math.ceil(needed * 2) / 2                              # round up to 0.5 s
+            if len(legs) == 1:
+                t = max(float(timing[key]), t)                        # never faster than the reference
+            t = max(t, 1.0)
+            d['legs'].append((name, np.asarray(a, dtype=float), np.asarray(b, dtype=float), t))
+            total += t
+        d[key] = total
     return d
 
 
@@ -719,6 +789,173 @@ def _range(spec):
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# 10. Pick strategies: elbow-down pick on a stand vs elbow-up pick + elbow flip through a "candle" pose
+# ---------------------------------------------------------------------------------------------------------------
+# The fast throws need the elbow-down branch (section 3). Two ways to get there from a ball:
+#   stand:  teach an elbow-down pick. At table height the elbow would be in the table, so the ball sits on a
+#           stand (pick.raise). Every cycle stays in one branch.
+#   candle: keep the current elbow-up pick (ball on the table) and flip the elbow every cycle through the
+#           "candle" (arm pointing straight up: lift -90 deg, elbow 0, the stretched arm far above the table).
+#           Each transfer becomes two rest-to-rest legs: pick -> candle -> windup and follow -> candle -> pick.
+#           pick.candle = [lift, elbow, wrist_1]; wrist_1 null = halfway between the pick's and the windup's
+#           wrist_1 (the wrist turn is split over both legs instead of added).
+#           throw_node sends ONE move per transfer today; running this needs a via point there (not built yet).
+# cycle_metrics() samples the whole cycle (transfers as straight joint-space lines, the swing on its splines)
+# and reports what the two options cost:
+#   * clearance: lowest elbow / wrist point over the cycle (joint AXES: the housings are ~0.06-0.08 m thicker);
+#   * swept area: area in the throwing plane covered by the arm (shoulder -> ball point, drawn 0.12 m thick) over
+#     the cycle, 1 cm raster. A plane projection: a proxy for how much space must be kept free, not a 3D volume;
+#   * cycle time and the peak joint speed of every transfer leg (1.5 * distance / time).
+LINK_RADIUS = 0.06          # m, half the drawn arm thickness for the swept area (UR10e links are ~0.12-0.15 m)
+
+
+def candle_pose(ctx, windup):
+    """Via pose for the candle strategy, or None for the stand strategy."""
+    if ctx.get('strategy') != 'candle':
+        return None
+    lift, elbow, wrist_1 = ctx['candle_spec']
+    q = np.array(ctx['q_ref'], dtype=float)
+    q[1], q[2] = float(lift), float(elbow)
+    q[3] = 0.5 * (ctx['q_ref'][3] + windup[3]) if wrist_1 is None else float(wrist_1)
+    return q
+
+
+def cycle_samples(ctx, d, n_leg=40, n_swing=60):
+    """[(segment name, q), ...] over one cycle: transfers (straight joint lines) + swing (splines)."""
+    out = []
+    for name, a, b, _ in d['legs']:
+        if name.endswith('-> pick'):
+            continue                                        # the return trip is listed after the swing
+        out += [(name, a + (b - a) * k / n_leg) for k in range(n_leg + 1)]
+    out += [('swing', state_at(d, dt)[0]) for dt in np.linspace(-d['T'], d['Tf'], n_swing)]
+    for name, a, b, _ in d['legs']:
+        if name.endswith('-> pick') or name.startswith('follow'):
+            if not name.startswith('pick'):
+                out += [(name, a + (b - a) * k / n_leg) for k in range(n_leg + 1)]
+    return out
+
+
+def swept_mask(ctx, qs, cell=0.01, extent=((-1.6, 1.8), (-0.3, 2.0))):
+    """Boolean raster (z rows, s columns) of the throwing plane covered by the arm in any of the poses qs."""
+    (s0, s1), (z0, z1) = extent
+    S, Z = np.meshgrid(np.arange(s0, s1, cell), np.arange(z0, z1, cell))
+    mask = np.zeros(S.shape, dtype=bool)
+    order = ['shoulder', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3', 'tool0', 'tcp']
+    for q in qs:
+        pts = ctx['arm'].points(q)
+        xy = [np.array(ctx['plane'].sz(pts[n])) for n in order]
+        for a, b in zip(xy, xy[1:]):
+            ab = b - a
+            L2 = float(ab @ ab)
+            t = np.zeros(S.shape) if L2 < 1e-12 else np.clip(((S - a[0]) * ab[0] + (Z - a[1]) * ab[1]) / L2, 0, 1)
+            mask |= (S - (a[0] + t * ab[0])) ** 2 + (Z - (a[1] + t * ab[1])) ** 2 <= LINK_RADIUS ** 2
+    return mask, (S, Z), cell
+
+
+def cycle_metrics(ctx, d):
+    samples = cycle_samples(ctx, d)
+    low = (math.inf, None, None)
+    for name, q in samples:
+        pts = ctx['arm'].points(q)
+        for part in ('elbow', 'wrist_1', 'wrist_2', 'wrist_3'):
+            z = ctx['plane'].sz(pts[part])[1]
+            if z < low[0]:
+                low = (z, part, name)
+    pick_pts = ctx['arm'].points(ctx['q_ref'])
+    mask, _, cell = swept_mask(ctx, [q for _, q in samples])
+    transfers = [q for name, q in samples if name != 'swing']
+    t_mask, _, _ = swept_mask(ctx, transfers)
+    timing = ctx['reference']['timing']
+    cycle = (float(timing['pick_wait']) + d['to_windup'] + float(timing['windup_hold']) + d['T'] + d['Tf']
+             + d['to_pick'])
+    legs = []
+    for name, a, b, t in d['legs']:
+        dq = np.abs(b - a)
+        k = int(np.argmax(dq))
+        legs.append((name, t, 1.5 * float(dq[k]) / t, JOINTS[k].replace('_joint', ''), float(dq[k])))
+    return {'low': low, 'pick_elbow_z': ctx['plane'].sz(pick_pts['elbow'])[1],
+            'pick_ball_z': ctx['plane'].sz(pick_pts['tcp'])[1], 'area': mask.sum() * cell ** 2,
+            'transfer_area': t_mask.sum() * cell ** 2, 'cycle': cycle, 'legs': legs,
+            'swing_peak': float(np.max(np.abs(d['qd']))), 'mask': mask}
+
+
+def compare_strategies(cfg, config_dir, docs, plot=True):
+    rows = []
+    for strategy in ('stand', 'candle'):
+        c = copy.deepcopy(cfg)
+        c.setdefault('pick', {})['strategy'] = strategy
+        ctx = make_context(c, config_dir)
+        designs, _, rejected = search(ctx, c)
+        if not designs:
+            print(f'{strategy}: NO FEASIBLE DESIGN ({sorted(rejected.items(), key=lambda x: -x[1])[:3]})')
+            continue
+        d = designs[0]
+        rows.append((strategy, ctx, d, cycle_metrics(ctx, d)))
+    print(f"\nPick strategy comparison (release {cfg['release']['angle_deg']} deg, best design of each):")
+    for strategy, ctx, d, m in rows:
+        z, part, seg = m['low']
+        print(f"\n  {strategy.upper()}: pick {fmt_pose(ctx['q_ref'])} ({ctx['pick_note']})")
+        if d.get('candle') is not None:
+            print(f"    candle pose      {fmt_pose(d['candle'])}")
+        print(f"    ball at pick     {m['pick_ball_z']:+.2f} m, elbow axis at pick {m['pick_elbow_z']:+.2f} m above "
+              f"the base plane")
+        print(f"    lowest elbow/wrist axis over the cycle: {z:+.3f} m ({part}, {seg})")
+        print(f"    swept area in the plane: {m['area']:.2f} m^2 (transfers alone {m['transfer_area']:.2f} m^2)")
+        print(f"    release {fmt_pose(d['release'])}, {d['speed']:.2f} m/s, swing peak {m['swing_peak']:.2f} rad/s, "
+              f"spread +-50 ms {spread(ctx, d, 0.05) * 100:.1f} cm")
+        print(f"    cycle time {m['cycle']:.1f} s (to_windup {d['to_windup']:.1f} s, to_pick {d['to_pick']:.1f} s)")
+        for name, t, v, joint, dq in m['legs']:
+            print(f"      {name:18s} {t:4.1f} s, biggest turn {joint} {math.degrees(dq):5.0f} deg, peak "
+                  f"{v:.2f} rad/s")
+    if len(rows) == 2:
+        (_, _, _, a), (_, _, _, b) = rows
+        print(f"\n  candle - stand: cycle {b['cycle'] - a['cycle']:+.1f} s, swept area "
+              f"{b['area'] - a['area']:+.2f} m^2, lowest elbow/wrist {b['low'][0] - a['low'][0]:+.3f} m")
+    if plot and rows:
+        plot_strategies(rows, os.path.join(docs, 'pick_strategy_compare.png'))
+    return rows
+
+
+def plot_strategies(rows, path):
+    plt = _plt()
+    if plt is None:
+        return
+    fig, axes = plt.subplots(1, len(rows), figsize=(7 * len(rows), 6.5), sharey=True)
+    axes = np.atleast_1d(axes)
+    order = ['base', 'shoulder', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3', 'tool0', 'tcp']
+    for ax, (strategy, ctx, d, m) in zip(axes, rows):
+        _, (S, Z), cell = swept_mask(ctx, [ctx['q_ref']])
+        ax.contourf(S, Z, m['mask'].astype(float), levels=[0.5, 1.5], colors=['tab:blue'], alpha=0.18)
+        poses = [('pick', ctx['q_ref'], '0.55', '-')]
+        if d.get('candle') is not None:
+            poses.append(('candle', d['candle'], 'tab:green', '-'))
+        poses += [('windup', d['windup'], '0.3', ':'), ('release', d['release'], 'k', '-')]
+        for label, q, color, style in poses:
+            pts = ctx['arm'].points(q)
+            xy = np.array([ctx['plane'].sz(pts[n]) for n in order])
+            ax.plot(xy[:, 0], xy[:, 1], style, color=color, marker='o', ms=3, lw=2, label=f'arm at {label}')
+        ax.axhline(0.0, color='k', lw=1)
+        ax.axhline(ctx['limits']['min_height'], color='k', lw=0.5, ls=':', label='min_height')
+        if m['pick_ball_z'] > 0.05:
+            s_b = ctx['plane'].sz(ctx['arm'].tcp(ctx['q_ref']))[0]
+            hw = ctx['stand_half_width']
+            ax.add_patch(plt.Rectangle((s_b - hw, 0), 2 * hw, m['pick_ball_z'] - 0.03, color='tab:brown',
+                                       alpha=0.5, label='stand'))
+        z, part, seg = m['low']
+        ax.set_title(f"{strategy}: cycle {m['cycle']:.1f} s, swept {m['area']:.2f} m^2,\nlowest elbow/wrist axis "
+                     f"{z:.2f} m ({part}, {seg})", fontsize=10)
+        ax.set_xlabel('s: forward in the throwing plane [m]')
+        ax.set_aspect('equal')
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8, loc='upper right')
+    axes[0].set_ylabel('z: height above the base plane [m]')
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f'Plot: {os.path.relpath(path)}')
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # 9. Output
 # ---------------------------------------------------------------------------------------------------------------
 def fmt_pose(q):
@@ -783,15 +1020,17 @@ def write_params(ctx, d, path):
         f"# arm.max_joint_velocity {lim['node_max_joint_velocity']} (swing peak "
         f"{float(np.max(np.abs(d['qd']))):.2f} rad/s); transfer moves are timed for "
         f"{ctx['reference'].get('arm', {}).get('max_joint_velocity', 1.0)} rad/s.",
-        f"# gripper.latency {ctx['latency']} s = measured mean of the real gripper at 10 Hz (5 pairs): re-measure.",
-        f"# throw_node opens {node_trigger_offset(ctx, d) * 1000:+.0f} ms late every throw (its latency compensation "
-        f"assumes constant speed): RELEASE ERROR shows it.",
+        f"# gripper.latency {ctx['latency']} s = PRELIMINARY: mean of only 5 real opens at 10 Hz (2026-12-16). "
+        f"Measure >= 20 pairs, then update.",
         '# Only works at 100 % speed slider (slider scales every velocity). Use ONLY with the lab supervisor\'s OK:',
         '#   check_throw with this file -> simulation -> real robot.',
     ]
     if ctx['pick_changed']:
+        elbow_z = ctx['plane'].sz(ctx['arm'].points(ctx['q_ref'])['elbow'])[1]
         header.append(f'# NEW PICK POSE (elbow branch {ctx["branch"]}, {ctx["pick_note"]}): teach/verify it on the '
                       f'pendant before the first run.')
+        header.append(f'# Elbow AXIS at the pick only {elbow_z:.2f} m above the table (housing ~0.07 m thick): '
+                      f'compare with the candle strategy (--pick-strategy compare, README).')
     with open(path, 'w') as f:
         f.write('\n'.join(header) + '\n')
         yaml.dump(params_file(ctx, d), f, Dumper=_ParamsDumper, sort_keys=False, default_flow_style=False)
@@ -838,16 +1077,17 @@ def report(ctx, d):
     e = ctx['sens']['speed_error']
     print(f"  release speed -/+{e:.0%}:  {cm(s['speed'][-e])} / {cm(s['speed'][e])}   spread "
           f"{s['speed_spread'] * 100:5.1f} cm")
-    print(f"  gripper rate 10 Hz (jitter +-50 ms): spread {s['spread'].get(50, math.nan) * 100:.1f} cm;  "
+    print(f"  gripper rate (MODEL jitter = +-half cycle) 10 Hz +-50 ms: spread "
+          f"{s['spread'].get(50, math.nan) * 100:.1f} cm;  "
           f"50 Hz (+-10 ms): {s['spread'].get(10, math.nan) * 100:.1f} cm")
     print(f"  why (first order): landing moves {s['slope']['early']:+.1f} mm per ms when opening early, "
           f"{s['slope']['late']:+.1f} mm/ms late. Tangential acceleration of the ball point "
           f"{s['a_t']['early']:+.1f} m/s^2 before / {s['a_t']['late']:+.1f} after the release, plus "
           f"g sin(alpha) = {s['g_sin']:+.1f}; max-range angle for this speed and height "
           f"{deg(s['alpha_star']):.1f} deg")
-    print(f"  throw_node trigger (assumes constant speed over the {ctx['latency']} s latency): opens "
-          f"{s['node_offset'] * 1000:+.1f} ms after the release pose -> {cm(s['node_offset_miss'])} (SYSTEMATIC, "
-          f"same every throw; the RELEASE ERROR line of throw_node shows it)")
+    print(f"  throw_node trigger: uses the planned spline (since 2026-12-17) -> no systematic offset; the OLD "
+          f"constant-speed compensation would open {s['node_offset'] * 1000:+.1f} ms late -> "
+          f"{cm(s['node_offset_miss'])}")
     for k in (0.9, 0.5):
         print(f"  speed slider {k:4.0%}: {cm(miss(ctx, d['release'], d['qd'], k))}  (throws only work at 100 %)")
 
@@ -914,8 +1154,8 @@ def plot_sensitivity(ctx, d, path, title):
     dts = np.linspace(-0.06, 0.06, 121)
     errs = [miss(ctx, *state_at(d, dt)) for dt in dts]
     fig, ax = plt.subplots(figsize=(8, 4.5))
-    ax.axvspan(-50, 50, color='tab:red', alpha=0.08, label='jitter window 10 Hz (+-50 ms)')
-    ax.axvspan(-10, 10, color='tab:green', alpha=0.2, label='jitter window 50 Hz (+-10 ms)')
+    ax.axvspan(-50, 50, color='tab:red', alpha=0.08, label='model jitter, 10 Hz gripper (+-50 ms)')
+    ax.axvspan(-10, 10, color='tab:green', alpha=0.2, label='model jitter, 50 Hz gripper (+-10 ms)')
     ax.plot(dts * 1000, np.array(errs, dtype=float) * 100, color='k', lw=2, label='landing error')
     for f, c in ((-ctx['sens']['speed_error'], 'tab:blue'), (ctx['sens']['speed_error'], 'tab:orange')):
         m = miss(ctx, d['release'], d['qd'], 1 + f)
@@ -943,11 +1183,11 @@ def plot_sweep(rows, path, title):
     ang = [a for a, _ in ok]
     fig, ax = plt.subplots(figsize=(8, 4.5))
     ax.plot(ang, [d['sens']['spread'][50] * 100 for _, d in ok], 'o-', color='tab:red',
-            label='spread, jitter +-50 ms (10 Hz)')
+            label='spread, +-50 ms (model: 10 Hz gripper)')
     ax.plot(ang, [d['sens']['spread'][25] * 100 for _, d in ok], 'o-', color='tab:orange',
-            label='spread, jitter +-25 ms (20 Hz)')
+            label='spread, +-25 ms (model: 20 Hz gripper)')
     ax.plot(ang, [d['sens']['spread'][10] * 100 for _, d in ok], 'o-', color='tab:green',
-            label='spread, jitter +-10 ms (50 Hz)')
+            label='spread, +-10 ms (model: 50 Hz gripper)')
     ax.plot(ang, [d['sens']['speed_spread'] * 100 for _, d in ok], 's--', color='tab:blue',
             label='spread, release speed +-5 %')
     first = True
@@ -1005,7 +1245,19 @@ def make_context(cfg, config_dir):
     }
     if not all(1.5 <= k <= 3.0 for k in ctx['vt_ratio']):
         raise SystemExit('swing.vt_ratio must lie in [1.5, 3] (throw_node overshoot / peak-speed rule)')
-    pick, raised, note = choose_pick(ctx, ctx['branch'], cfg.get('pick', {}).get('raise', [0.0, 0.6, 0.02]))
+    pick_cfg = cfg.get('pick', {})
+    ctx['stand'], ctx['stand_half_width'] = None, float(pick_cfg.get('stand_half_width', 0.05))
+    ctx['min_elbow_bend'] = float(pick_cfg.get('min_elbow_bend', 1.0))
+    ctx['strategy'] = pick_cfg.get('strategy', 'stand')
+    ctx['candle_spec'] = pick_cfg.get('candle', [-math.pi / 2, 0.0, None])
+    other_branch = branch_sign(ctx['branch']) * q_pick[ELBOW] < 0
+    if ctx['strategy'] == 'candle' and other_branch:
+        pick, raised, note = q_pick.copy(), 0.0, 'reference pick kept, elbow flips through the candle pose'
+    else:
+        if ctx['strategy'] == 'candle':
+            ctx['strategy'] = 'stand'                  # same branch: nothing to flip, no candle needed
+        pick, raised, note = choose_pick(ctx, ctx['branch'], pick_cfg.get('raise', [0.0, 0.6, 0.02]),
+                                         pick_cfg.get('shift', [-0.4, 0.6, 0.05]))
     if pick is None:
         raise SystemExit(f'elbow branch {ctx["branch"]}: {note}')
     ctx.update(q_ref=pick, pick_raise=raised, pick_note=note,
@@ -1023,6 +1275,8 @@ def load_config(args):
     for (section, key), value in simple.items():
         if value is not None:
             cfg.setdefault(section, {})[key] = value
+    if args.pick_strategy in ('stand', 'candle'):
+        cfg.setdefault('pick', {})['strategy'] = args.pick_strategy
     if args.tcp_offset is not None:
         cfg.setdefault('tool', {})['tcp_offset'] = args.tcp_offset
     if args.kinematics is not None:
@@ -1068,6 +1322,8 @@ def main(argv=None):
     ap.add_argument('--release-pose', type=float, nargs=6, metavar='Q', help='fixed release pose (no search)')
     ap.add_argument('--branch', choices=['positive', 'negative', 'any'], help='elbow branch (pick and throw)')
     ap.add_argument('--objective', choices=['spread', 'usage'], help='how to rank designs')
+    ap.add_argument('--pick-strategy', choices=['stand', 'candle', 'compare'],
+                    help='elbow-down pick on a stand, or elbow-up pick + candle flip; compare = both (section 10)')
     ap.add_argument('--mode', choices=['minmax', 'lift_elbow', 'pinv'], help='joint velocity choice')
     ap.add_argument('--vt-ratio', type=float, nargs=2, metavar=('SWING', 'FOLLOW'),
                     help='v*T/distance of the swing and follow splines, each in [1.5, 3] (default 2 2)')
@@ -1089,6 +1345,12 @@ def main(argv=None):
     if args.evaluate:
         evaluate_params(ctx, args.evaluate, args.speed_scaling)
         return 0
+    if args.pick_strategy == 'compare':
+        if not args.no_plot:
+            os.makedirs(args.docs, exist_ok=True)
+        rows = compare_strategies(cfg, os.path.dirname(os.path.abspath(args.config)), args.docs,
+                                  plot=not args.no_plot)
+        return 0 if rows else 1
 
     target_xyz = plane.to_base(ctx['s_target'], ctx['height'])
     print(f"Kinematics: {ctx['arm'].source}; ball point {ctx['arm'].tcp_offset} m from tool0")

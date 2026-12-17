@@ -8,6 +8,7 @@ from control_msgs.action import ParallelGripperCommand
 import pytest
 import rclpy.logging
 from throw_robot.throw_node import (Abort, big_turns, crossing_time, cubic, hardware_kind, ReleasePredictor,
+                                    SwingPlan,
                                    robot_refusal, ThrowNode)
 
 
@@ -117,6 +118,62 @@ def test_processing_delay_extends_the_horizon():
     pred.armed = True
     t_open, predicted = pred.update(0.0, 1.0 - 2.5 * 0.003, 2.5, now=0.0015)
     assert predicted and t_open == pytest.approx(0.003)
+
+
+# ---------------------------------------------------------------- planned-trajectory latency compensation
+# shoulder_lift of config/throw_lab_fast.yaml (20 deg design): accelerating swing, gripper latency 0.25 s
+FAST = dict(windup=-0.7485, release=-0.54, velocity=0.379, duration=1.1)
+
+
+def test_swing_plan_is_the_controller_spline():
+    plan = SwingPlan(**FAST)
+    lo, hi, vmax = cubic(FAST['windup'], 0.0, FAST['release'], FAST['velocity'], FAST['duration'])
+    assert plan.position(0.0) == pytest.approx(FAST['windup']) and plan.velocity(0.0) == pytest.approx(0.0)
+    assert plan.position(1.1) == pytest.approx(FAST['release']) and plan.velocity(1.1) == pytest.approx(0.379)
+    assert lo == pytest.approx(FAST['windup']) and hi == pytest.approx(FAST['release'])
+    for tau in (0.05, 0.3, 0.77, 1.05):
+        assert plan.time_at(plan.position(tau)) == pytest.approx(tau, abs=1e-9)
+        h = 1e-6
+        assert plan.velocity(tau) == pytest.approx((plan.position(tau + h) - plan.position(tau - h)) / 2e-6,
+                                                   abs=1e-6)
+
+
+def run_planned_swing(direction, scaling, latency=0.25, use_plan=True, dt=0.002):
+    """Feed /joint_states-like samples of the planned swing, run by the controller at `scaling` (slider):
+    real time t -> trajectory time tau = scaling * t. Returns (send time + latency) - real release time, i.e.
+    how late the fingers start to open (> 0 = late)."""
+    sign = direction
+    plan = SwingPlan(sign * FAST['windup'], sign * FAST['release'], sign * FAST['velocity'], FAST['duration'])
+    t_release = FAST['duration'] / scaling
+    trigger = plan.position(FAST['duration'] - latency)
+    pred = ReleasePredictor(release=plan.r, arm_threshold=trigger, direction=sign, latency=latency,
+                            plan=plan if use_plan else None)
+    k = 0
+    while True:
+        t = k * dt + 0.0007     # samples not aligned with the plan (exactly on the open time = float edge case)
+        tau = min(scaling * t, FAST['duration'])
+        decision = pred.update(t, plan.position(tau), scaling * plan.velocity(tau))
+        if decision is not None:
+            t_open, predicted = decision
+            assert predicted
+            return t_open + latency - t_release
+        k += 1
+        assert t < 2 * t_release, 'never fired'
+
+
+@pytest.mark.parametrize('direction', [1.0, -1.0])
+@pytest.mark.parametrize('scaling', [1.0, 0.33])
+def test_planned_trigger_opens_exactly_on_an_accelerating_swing(direction, scaling):
+    assert run_planned_swing(direction, scaling) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_old_constant_speed_trigger_was_late_on_the_same_swing():
+    # what the mock measured before the fix (RELEASE ERROR +28.78 ms = this + ~0.7 ms timer delay)
+    assert run_planned_swing(1.0, 1.0, use_plan=False) == pytest.approx(0.0281, abs=0.001)
+
+
+def test_planned_trigger_without_latency_fires_at_the_release():
+    assert run_planned_swing(1.0, 1.0, latency=0.0) == pytest.approx(0.0, abs=1e-6)
 
 
 def test_crossing_time_interpolates_both_directions():

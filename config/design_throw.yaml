@@ -22,7 +22,9 @@ tool:
   tcp_offset: 0.157      # m along tool0 z: Hand-E fingertips (ball centre ~1-2 cm closer; put that here)
   # kinematics_file: ~/ur10e_calibration.yaml   # this robot's ur_calibration output instead of nominal DH
 
-gripper_latency: 0.25    # s, planned gripper.latency (measured ~0.25 s): needs swing time > 2 * latency
+# s, planned gripper.latency. PRELIMINARY REAL value: mean of only 5 opens of the real gripper at 10 Hz
+# (2026-12-16, 207-323 ms). Measure >= 20 pairs (tools/measure_gripper_latency.py), then update.
+gripper_latency: 0.25
 
 search:
   shoulder_lift: [-3.14, 0.0, 0.05]    # min, max, step (rad): upper arm above horizontal
@@ -48,9 +50,19 @@ search:
   max_complete: 400      # only the 400 release poses with the lowest joint-speed use get windup/follow + ranking
 
 pick:
-  # If the reference pick is in the other elbow branch: ball raised by this much (min, max, step in m) until the
-  # elbow stays above limits.min_height (a ball stand / higher pick table). 0 = same ball position.
+  # How the throw's elbow branch is reached from a ball (tool section 10; compare both: --pick-strategy compare):
+  #   stand:  teach an elbow-down pick; the ball sits on a stand (elbow would be in the table otherwise)
+  #   candle: keep the current elbow-up pick, flip the elbow every cycle through the candle pose below
+  #           (needs a via point in throw_node: not built yet)
+  strategy: stand
+  # stand: ball raised by this much (min, max, step in m) and, if needed, moved along the throw (shift: min, max,
+  # step in m) until the elbow and wrists clear the table AND the stand column under the ball.
   raise: [0.0, 0.6, 0.02]
+  shift: [-0.4, 0.6, 0.05]
+  stand_half_width: 0.05   # m, half width of the stand column in the throwing plane (a post of ~10 cm)
+  min_elbow_bend: 1.0      # rad, |elbow| at the stand pick: no nearly stretched picks at the edge of the reach
+  # candle: [shoulder_lift, elbow, wrist_1] of the via pose; wrist_1 null = halfway between pick and windup
+  candle: [-1.5708, 0.0, null]
 
 swing:
   # v*T / distance of the windup->release and release->follow splines, each in [1.5, 3] (throw_node rule):
@@ -61,8 +73,8 @@ swing:
 sensitivity:
   timing_ms: [10, 25, 50]   # gripper opens this much early / late (+-)
   speed_error: 0.05         # +-5 % release speed
-  # jitter window used for the ranking: half a gripper control cycle (10 Hz -> 50 ms, 50 Hz -> 10 ms; real gripper
-  # at 10 Hz measured 207-323 ms = mean 250 +- ~58 ms)
+  # jitter window used for the ranking. MODEL (assumption): +- half a gripper control cycle (10 Hz -> 50 ms,
+  # 50 Hz -> 10 ms), taken from the MOCK gripper (delay = 1..2 cycles). Not measured on the real gripper yet.
   jitter_ms: 50
 
 sweep:
