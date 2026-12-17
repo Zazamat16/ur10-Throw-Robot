@@ -966,14 +966,45 @@ def cm(m):
     return 'never lands' if m is None or not math.isfinite(m) else f'{m * 100:+6.1f} cm'
 
 
+LEG_TIMINGS = {'pick -> candle': 'to_candle', 'candle -> windup': 'candle_to_windup',
+               'follow -> candle': 'follow_to_candle', 'candle -> pick': 'candle_to_pick'}
+
+
+def design_timing(ctx, d):
+    """throw_node timing.* for a design. With the candle stop: the four leg times replace to_windup, and to_pick
+    stays the reference value (throw_node uses it only for the first move from wherever the arm stands)."""
+    t = dict(ctx['reference']['timing'], swing=d['T'], follow=d['Tf'])
+    if d.get('candle') is None:
+        t.update(to_windup=d['to_windup'], to_pick=d['to_pick'])
+    else:
+        t.pop('to_windup', None)
+        t.update({LEG_TIMINGS[name]: dur for name, _, _, dur in d['legs']})
+    return {k: float(v) for k, v in t.items()}
+
+
+def slowed(d, limit):
+    """The same swing (same windup / release / follow poses and joint-space path), only slower: release
+    velocities * k, swing and follow times / k, so that no swing joint exceeds 0.95 * limit. The ball then flies
+    slower and lands SHORT: a motion test, not a throw."""
+    k = min(1.0, 0.95 * limit / float(np.max(np.abs(d['qd']))))
+    s = dict(d)
+    s['T'] = math.ceil(d['T'] / k * 100) / 100                    # round the times UP to 10 ms ...
+    s['Tf'] = math.ceil(d['Tf'] / k * 100) / 100
+    s['qd'] = d['qd'] * d['T'] / s['T']                           # ... and keep v * T (the poses) unchanged
+    s['slow_factor'] = d['T'] / s['T']
+    return s
+
+
 def yaml_block(ctx, d):
-    t = dict(ctx['reference']['timing'], swing=d['T'], follow=d['Tf'], to_windup=d['to_windup'],
-             to_pick=d['to_pick'])
     lines = [
         f"    # --- tools/design_throw.py: target {ctx['distance']:.2f} m, height {ctx['height']:.2f} m, "
         f"release {math.degrees(d['alpha']):.1f} deg at {d['speed']:.2f} m/s ---",
         '    poses:',
         f"      pick:    {fmt_pose(ctx['q_ref'])}",
+    ]
+    if d.get('candle') is not None:
+        lines.append(f"      candle:  {fmt_pose(d['candle'])}")
+    lines += [
         f"      windup:  {fmt_pose(d['windup'])}",
         f"      release: {fmt_pose(d['release'])}",
         f"      follow:  {fmt_pose(d['follow'])}",
@@ -982,7 +1013,7 @@ def yaml_block(ctx, d):
     ]
     lines += [f'        {JOINTS[k]}: {d["qd"][k]:.4f}' for k in PLANAR]
     lines.append('    timing:')
-    lines += [f'      {k}: {float(v):.2f}' for k, v in t.items()]
+    lines += [f'      {k}: {v:.2f}' for k, v in design_timing(ctx, d).items()]
     return '\n'.join(lines)
 
 
@@ -994,37 +1025,74 @@ _ParamsDumper.add_representer(
     list, lambda dumper, data: dumper.represent_sequence('tag:yaml.org,2002:seq', data, flow_style=True))
 
 
-def params_file(ctx, d):
-    """Complete throw_node params dict: the reference file with the designed swing (and pick) put in, the node
-    speed limit raised to limits.node_max_joint_velocity and gripper.latency set to the design's latency."""
+def params_file(ctx, d, max_joint_velocity=None):
+    """Complete throw_node params dict: the reference file with the designed swing (pick, candle) put in, the
+    node speed limit = max_joint_velocity (default limits.node_max_joint_velocity) and gripper.latency set to the
+    design's latency."""
     params = copy.deepcopy(ctx['reference_file'])
     p = params['throw_node']['ros__parameters']
-    p['poses'].update(**{k: [round(float(x), 4) for x in d[k]] for k in ('windup', 'release', 'follow')})
+    rounded = {k: [round(float(x), 4) for x in d[k]] for k in ('windup', 'release', 'follow')}
     if ctx['pick_changed']:
-        p['poses']['pick'] = [round(float(x), 4) for x in ctx['q_ref']]
+        rounded['pick'] = [round(float(x), 4) for x in ctx['q_ref']]
+    if d.get('candle') is not None:
+        rounded['candle'] = [round(float(x), 4) for x in d['candle']]
+    pick = rounded.get('pick', p['poses']['pick'])
+    for name in ('candle', 'windup', 'release', 'follow'):     # pan / wrist_2 / wrist_3: EXACTLY the pick's
+        if name in rounded:
+            for k in (0, 4, 5):
+                rounded[name][k] = pick[k]
+    poses = {}
+    for name in ('pick', 'candle', 'windup', 'release', 'follow'):      # keep the cycle order in the file
+        if name in rounded or name in p['poses']:
+            poses[name] = rounded.get(name, p['poses'].get(name))
+    p['poses'] = poses
     p['swing']['release_velocity'] = {JOINTS[k]: float(round(d['qd'][k], 4)) for k in PLANAR}
-    p['timing'].update(swing=float(d['T']), follow=float(d['Tf']), to_windup=float(d['to_windup']),
-                       to_pick=float(d['to_pick']))
-    p['arm']['max_joint_velocity'] = float(ctx['limits']['node_max_joint_velocity'])
+    p['timing'] = design_timing(ctx, d)
+    p['arm']['max_joint_velocity'] = float(max_joint_velocity or ctx['limits']['node_max_joint_velocity'])
     p['gripper']['latency'] = float(ctx['latency'])
     return params
 
 
-def write_params(ctx, d, path):
+def write_params(ctx, d, path, slow=False):
+    """Write a throw_node params file. slow=True: the same swing time-stretched to the REFERENCE
+    arm.max_joint_velocity (throw_lab.yaml: 1.0) for a first real run (see slowed())."""
     lim = ctx['limits']
+    ref_limit = float(ctx['reference'].get('arm', {}).get('max_joint_velocity', 1.0))
     header = [
         f'# Generated by tools/design_throw.py from {os.path.relpath(ctx["reference_path"], PKG)} '
         f'(do not edit by hand: re-run the tool).',
-        f"# FAST throw: target {ctx['distance']:.2f} m / height {ctx['height']:.2f} m, release "
-        f"{math.degrees(d['alpha']):.1f} deg at {d['speed']:.2f} m/s, elbow branch {ctx['branch']}.",
-        f"# arm.max_joint_velocity {lim['node_max_joint_velocity']} (swing peak "
-        f"{float(np.max(np.abs(d['qd']))):.2f} rad/s); transfer moves are timed for "
-        f"{ctx['reference'].get('arm', {}).get('max_joint_velocity', 1.0)} rad/s.",
+    ]
+    if slow:
+        fast = d
+        d = slowed(d, ref_limit)
+        landed = miss(ctx, d['release'], d['qd'])
+        header += [
+            f"# SLOW MOTION TEST of the {math.degrees(fast['alpha']):.0f} deg throw: same poses and path as the fast "
+            f"version, swing at {d['slow_factor']:.0%} speed",
+            f"# (peak {float(np.max(np.abs(d['qd']))):.2f} rad/s <= arm.max_joint_velocity {ref_limit}). The ball "
+            f"flies at ~{fast['speed'] * d['slow_factor']:.2f} m/s and lands "
+            f"{'nowhere near' if landed is None else f'{-landed:.2f} m SHORT of'} the target: NOT a real throw.",
+            '# Use it first: low pendant slider, no ball, then with a ball. Lab supervisor present.',
+        ]
+        limit = ref_limit
+    else:
+        header += [
+            f"# FAST throw: target {ctx['distance']:.2f} m / height {ctx['height']:.2f} m, release "
+            f"{math.degrees(d['alpha']):.1f} deg at {d['speed']:.2f} m/s, elbow branch {ctx['branch']}.",
+            f"# arm.max_joint_velocity {lim['node_max_joint_velocity']} (swing peak "
+            f"{float(np.max(np.abs(d['qd']))):.2f} rad/s). Only works at 100 % speed slider (the slider scales "
+            f"every velocity).",
+        ]
+        limit = None
+    header += [
+        f'# Transfer moves are timed for {ref_limit} rad/s.',
         f"# gripper.latency {ctx['latency']} s = PRELIMINARY: mean of only 5 real opens at 10 Hz (2026-12-16). "
         f"Measure >= 20 pairs, then update.",
-        '# Only works at 100 % speed slider (slider scales every velocity). Use ONLY with the lab supervisor\'s OK:',
-        '#   check_throw with this file -> simulation -> real robot.',
+        "# Use ONLY with the lab supervisor's OK: check_throw with this file -> simulation -> real robot.",
     ]
+    if d.get('candle') is not None:
+        header.append('# Pick = the current elbow-up pick; the transfers stop at poses.candle (arm straight up, '
+                      '~1.7 m high: check the ceiling) to flip the elbow high above the table.')
     if ctx['pick_changed']:
         elbow_z = ctx['plane'].sz(ctx['arm'].points(ctx['q_ref'])['elbow'])[1]
         header.append(f'# NEW PICK POSE (elbow branch {ctx["branch"]}, {ctx["pick_note"]}): teach/verify it on the '
@@ -1033,8 +1101,8 @@ def write_params(ctx, d, path):
                       f'compare with the candle strategy (--pick-strategy compare, README).')
     with open(path, 'w') as f:
         f.write('\n'.join(header) + '\n')
-        yaml.dump(params_file(ctx, d), f, Dumper=_ParamsDumper, sort_keys=False, default_flow_style=False)
-    print(f'\nWrote {os.path.abspath(path)}')
+        yaml.dump(params_file(ctx, d, limit), f, Dumper=_ParamsDumper, sort_keys=False, default_flow_style=False)
+    print(f'\nWrote {os.path.abspath(path)}' + (f' (slow: {d["slow_factor"]:.0%} speed)' if slow else ''))
 
 
 def report(ctx, d):
@@ -1055,8 +1123,10 @@ def report(ctx, d):
           f"(vt_ratio {d['vt_ratio'][0]}/{d['vt_ratio'][1]}), peak joint acceleration {d['accel']:.2f} rad/s^2")
     print(f"  windup          {fmt_pose(d['windup'])}")
     print(f"  follow          {fmt_pose(d['follow'])}")
-    print(f"Transfer moves    pick -> windup {d['to_windup']:.1f} s, follow -> pick {d['to_pick']:.1f} s "
-          f"(slow enough for arm.max_joint_velocity of the reference params; paths clear)")
+    print('Transfer moves    ' + ', '.join(f'{name} {dur:.1f} s' for name, _, _, dur in d['legs'])
+          + ' (each rest-to-rest, slow enough for arm.max_joint_velocity of the reference params; paths clear)')
+    if d.get('candle') is not None:
+        print(f"  candle stop     {fmt_pose(d['candle'])} (arm straight up: elbow flips high above the table)")
     print(f"Pick to teach     {fmt_pose(ctx['q_ref'])}  (elbow branch {ctx['branch']}: {ctx['pick_note']})")
     if ctx['pick_changed']:
         ref = ctx['q_ref_original']
@@ -1335,6 +1405,8 @@ def main(argv=None):
     ap.add_argument('--docs', default=DEFAULT_DOCS, help='folder for the plots (default: docs/ of the package)')
     ap.add_argument('--no-plot', action='store_true')
     ap.add_argument('--out-yaml', help='also write a COMPLETE throw_node params file with this design')
+    ap.add_argument('--out-yaml-slow', help='also write the same swing slowed down to the reference '
+                    'arm.max_joint_velocity (first real run: motion test, the ball lands short)')
     ap.add_argument('--evaluate', metavar='PARAMS', help='only predict where an existing params file throws')
     ap.add_argument('--speed-scaling', type=float, nargs='+', default=[1.0, 0.33],
                     help='slider values for --evaluate (default 1.0 0.33)')
@@ -1407,6 +1479,8 @@ def main(argv=None):
     print(yaml_block(ctx, d))
     if args.out_yaml:
         write_params(ctx, d, args.out_yaml)
+    if args.out_yaml_slow:
+        write_params(ctx, d, args.out_yaml_slow, slow=True)
     if not args.no_plot:
         os.makedirs(args.docs, exist_ok=True)
         tag = f"{ctx['branch']}_{math.degrees(d['alpha']):.0f}deg"

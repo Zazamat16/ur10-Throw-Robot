@@ -165,25 +165,61 @@ def test_search_finds_a_design_that_hits_and_respects_the_limits():
             assert dt.pose_problem(ctx, q) is None
 
 
-def test_params_file_is_a_complete_throw_node_config():
-    ctx, cfg = context()
-    d = dt.search(ctx, cfg)[0][0]
-    params = yaml.safe_load(yaml.dump(dt.params_file(ctx, d), Dumper=dt._ParamsDumper))
-    p = params['throw_node']['ros__parameters']
+def check_params(ctx, d, p, vmax_node):
     for name in ('pick', 'windup', 'release', 'follow'):
         assert len(p['poses'][name]) == 6
     assert set(p['swing']['release_velocity']) == {dt.JOINTS[k] for k in dt.PLANAR}
     assert all(isinstance(t, float) for t in p['timing'].values())     # throw_node refuses ints
     assert p['arm']['allow_real_robot'] is False                        # interlock untouched
-    assert p['arm']['max_joint_velocity'] == ctx['limits']['node_max_joint_velocity'] == 1.9   # fast config
-    assert np.max(np.abs(d['qd'])) <= 1.9
+    assert p['arm']['max_joint_velocity'] == vmax_node
+    assert max(abs(v) for v in p['swing']['release_velocity'].values()) <= vmax_node
     assert p['gripper']['latency'] == ctx['latency']
-    assert p['poses']['pick'] == pytest.approx(ctx['q_ref'], abs=1e-4)  # pick in the throw's elbow branch
-    assert p['poses']['pick'][dt.ELBOW] < 0 and p['poses']['release'][dt.ELBOW] < 0     # no elbow flip
-    # transfer moves slow enough for the REFERENCE speed limit (throw_lab.yaml: 1.0; 1.5 * distance / time)
-    vmax = ctx['reference']['arm']['max_joint_velocity']
-    for a, b, t in (('pick', 'windup', 'to_windup'), ('follow', 'pick', 'to_pick')):
+    for name in ('candle', 'windup', 'release', 'follow'):            # fixed joints EXACTLY the pick's
+        if name in p['poses']:
+            for k in (0, 4, 5):
+                assert p['poses'][name][k] == p['poses']['pick'][k]
+
+
+def test_params_file_candle_is_a_complete_throw_node_config():
+    ctx, cfg = context(**{'release.angle_deg': 20.0})
+    assert ctx['strategy'] == 'candle'                                  # chosen 2026-12-17
+    d = dt.search(ctx, narrow(cfg))[0][0]
+    params = yaml.safe_load(yaml.dump(dt.params_file(ctx, d), Dumper=dt._ParamsDumper))
+    p = params['throw_node']['ros__parameters']
+    check_params(ctx, d, p, ctx['limits']['node_max_joint_velocity'])
+    assert p['poses']['pick'] == pytest.approx(PICK)                    # the real-tested pick, unchanged
+    assert p['poses']['pick'][dt.ELBOW] > 0 > p['poses']['release'][dt.ELBOW]
+    assert p['poses']['candle'][1:3] == pytest.approx([-1.5708, 0.0])
+    assert 'to_windup' not in p['timing']
+    legs = [('pick', 'candle', 'to_candle'), ('candle', 'windup', 'candle_to_windup'),
+            ('follow', 'candle', 'follow_to_candle'), ('candle', 'pick', 'candle_to_pick')]
+    vmax = ctx['reference']['arm']['max_joint_velocity']                # transfers timed for throw_lab's 1.0
+    for a, b, t in legs:
         assert 1.5 * np.max(np.abs(np.subtract(p['poses'][b], p['poses'][a]))) / p['timing'][t] <= vmax + 1e-9
+
+
+def test_params_file_stand():
+    ctx, cfg = context(**{'release.angle_deg': 20.0, 'pick.strategy': 'stand'})
+    d = dt.search(ctx, narrow(cfg))[0][0]
+    p = yaml.safe_load(yaml.dump(dt.params_file(ctx, d), Dumper=dt._ParamsDumper))['throw_node']['ros__parameters']
+    check_params(ctx, d, p, 1.9)
+    assert 'candle' not in p['poses'] and 'to_windup' in p['timing']
+    assert p['poses']['pick'][dt.ELBOW] < 0 and p['poses']['release'][dt.ELBOW] < 0     # no elbow flip
+
+
+def test_slow_version_keeps_the_path_and_the_limit():
+    throw_node = pytest.importorskip('throw_robot.throw_node')
+    ctx, cfg = context(**{'release.angle_deg': 20.0})
+    d = dt.search(ctx, narrow(cfg))[0][0]
+    s = dt.slowed(d, 1.0)
+    assert np.max(np.abs(s['qd'])) <= 0.95 + 1e-9 < np.max(np.abs(d['qd']))
+    assert s['qd'] * s['T'] == pytest.approx(d['qd'] * d['T'])         # same windup pose (vT / 2 = D)
+    assert s['qd'] * s['Tf'] == pytest.approx(d['qd'] * d['Tf'], rel=0.02)
+    for k in dt.PLANAR:                                                 # throw_node: no overshoot, peak <= 1.0
+        lo, hi, vmax = throw_node.cubic(d['windup'][k], 0.0, d['release'][k], s['qd'][k], s['T'])
+        assert min(d['windup'][k], d['release'][k]) - 1e-3 <= lo and hi <= max(d['windup'][k], d['release'][k]) + 1e-3
+        assert vmax <= 1.0
+    assert dt.miss(ctx, s['release'], s['qd']) < -0.3                   # motion test: the ball lands short
 
 
 def test_elbow_up_cannot_throw_a_metre_to_the_target():
@@ -221,7 +257,7 @@ def test_elbow_down_pick_needs_a_stand_that_the_arm_clears():
     # the table. Raising the ball straight up (0.40 m) is NOT enough: the stand column under the ball would then
     # go through the elbow / upper arm. The tool also moves the ball along the throw: 0.26 m higher and 0.40 m
     # further out, elbow bent >= pick.min_elbow_bend.
-    ctx, _ = context()
+    ctx, _ = context(**{'pick.strategy': 'stand'})
     assert ctx['branch'] == 'negative' and ctx['pick_changed'] and ctx['strategy'] == 'stand'
     assert ctx['pick_raise'] == pytest.approx(0.26, abs=0.021)
     assert abs(ctx['q_ref'][dt.ELBOW]) >= ctx['min_elbow_bend']
@@ -336,7 +372,7 @@ def test_flatter_release_is_less_sensitive_to_gripper_jitter():
     # Documented result (2026-12-17): for the 1.5 m target the landing spread for +-50 ms grows with the
     # release angle (speed term g sin(alpha) + arm acceleration, see section 7)
     spreads = []
-    for ang in (20.0, 30.0):
+    for ang in (20.0, 25.0):                 # candle: 30+ deg infeasible (joint speeds)
         ctx, cfg = context(**{'release.angle_deg': ang})
         d = dt.search(ctx, narrow(cfg))[0][0]
         spreads.append(dt.spread(ctx, d, 0.05))

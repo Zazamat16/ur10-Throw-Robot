@@ -61,13 +61,15 @@ def main():
     # ---- summary of what throw_node would do
     p, t = node.poses, node.timing
     print('\nPoses [pan, lift, elbow, wrist_1, wrist_2, wrist_3] (rad):')
-    for name in ('pick', 'windup', 'release', 'follow'):
-        print(f'  {name:8s} [' + ', '.join(f'{x:+.4f}' for x in p[name]) + ']')
-    print('\nMoves (joint changes; only joints that move):')
-    moves = (('pick -> windup', p['pick'], p['windup'], t['to_windup']),
-             ('windup -> release (swing)', p['windup'], p['release'], t['swing']),
-             ('release -> follow', p['release'], p['follow'], t['follow']),
-             ('follow -> pick', p['follow'], p['pick'], t['to_pick']))
+    for name in ('pick', 'candle', 'windup', 'release', 'follow'):
+        if name in p:
+            print(f'  {name:8s} [' + ', '.join(f'{x:+.4f}' for x in p[name]) + ']')
+    print('\nMoves (joint changes; only joints that move)'
+          + (': transfers stop at the candle pose' if node.candle else '') + ':')
+    moves = ([(what, a, p[name], dur) for what, a, name, dur in node.transfer_legs('to_windup')]
+             + [('windup -> release (swing)', p['windup'], p['release'], t['swing']),
+                ('release -> follow', p['release'], p['follow'], t['follow'])]
+             + [(what, a, p[name], dur) for what, a, name, dur in node.transfer_legs('to_pick')])
     for what, a, b, dur in moves:
         changes = ', '.join(f'{j.replace("_joint", "")} {deg(y - x)}'
                             for x, y, j in zip(a, b, JOINTS) if abs(y - x) > 1e-6)

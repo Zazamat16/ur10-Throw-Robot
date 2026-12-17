@@ -3,13 +3,16 @@
 Run:  cd ~/ros2_ws && colcon test --packages-select throw_robot && colcon test-result --verbose
   or: python3 -m pytest src/throw_robot/test/test_throw_logic.py
 """
+import os
+
 from action_msgs.msg import GoalStatus
 from control_msgs.action import ParallelGripperCommand
 import pytest
+import rclpy
+import rclpy.context
 import rclpy.logging
 from throw_robot.throw_node import (Abort, big_turns, crossing_time, cubic, hardware_kind, ReleasePredictor,
-                                    SwingPlan,
-                                   robot_refusal, ThrowNode)
+                                    robot_refusal, SwingPlan, ThrowConfig, ThrowNode)
 
 
 def node_with_gripper_result(status, stalled, reached_goal, position):
@@ -207,3 +210,53 @@ def test_real_or_unknown_robot_refused_unless_allowed():
     assert 'REAL ROBOT' in robot_refusal('real', ['ur_robot_driver/URPositionHardwareInterface'], allowed=False)
     assert 'UNKNOWN' in robot_refusal('unknown', [], allowed=False)
     assert robot_refusal('real', ['x'], allowed=True) is None
+
+
+# ---------------------------------------------------------------- candle stop (poses.candle) in the real configs
+CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config')
+
+
+def load_config(name, *overrides):
+    """Load a params file through ThrowConfig (the code throw_node and check_throw use). No robot needed."""
+    args = ['--ros-args', '--params-file', os.path.join(CONFIG, name)]
+    for o in overrides:
+        args += ['-p', o]
+    context = rclpy.context.Context()
+    rclpy.init(args=args, context=context)
+    try:
+        node = ThrowConfig('throw_node', context=context)
+        out = {'candle': node.candle, 'legs': {r: [(w, n, t) for w, _, n, t in node.transfer_legs(r)]
+                                               for r in ('to_windup', 'to_pick')},
+               'poses': node.poses, 'peak': node.swing_peak, 'notes': node.notes, 'timing': node.timing}
+        node.destroy_node()
+        return out
+    finally:
+        rclpy.shutdown(context=context)
+
+
+def test_lab_config_without_candle_unchanged():
+    c = load_config('throw_lab.yaml')
+    assert not c['candle']
+    assert c['legs']['to_windup'] == [('pick -> windup', 'windup', 3.0)]
+    assert c['legs']['to_pick'] == [('follow -> pick', 'pick', 4.0)]
+
+
+@pytest.mark.parametrize('name,limit', [('throw_lab_fast.yaml', 1.9), ('throw_lab_candle_slow.yaml', 1.0)])
+def test_candle_configs_route_through_the_candle(name, limit):
+    c = load_config(name)
+    assert c['candle'] and c['peak'] <= limit
+    assert [w for w, _, _ in c['legs']['to_windup']] == ['pick -> candle', 'candle -> windup']
+    assert [w for w, _, _ in c['legs']['to_pick']] == ['follow -> candle', 'candle -> pick']
+    assert c['poses']['candle'][2] == 0.0                              # elbow stretched: straight up
+    assert not any('turns' in n for n in c['notes'])                   # no leg turns a joint > 180 deg
+
+
+def test_slow_candle_config_has_the_same_poses_as_the_fast_one():
+    fast, slow = load_config('throw_lab_fast.yaml'), load_config('throw_lab_candle_slow.yaml')
+    assert fast['poses'] == slow['poses']
+    assert slow['timing']['swing'] > fast['timing']['swing'] and slow['peak'] < fast['peak']
+
+
+def test_candle_config_without_leg_timing_is_refused():
+    with pytest.raises(Abort, match='candle_to_windup'):
+        load_config('throw_lab_fast.yaml', 'timing.candle_to_windup:=-1.0')

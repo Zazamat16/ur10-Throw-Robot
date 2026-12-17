@@ -37,6 +37,10 @@ TRIGGER_JOINT = 'shoulder_lift_joint'   # its position decides when the gripper 
 TRIGGERS = ('joint_states', 'feedback')
 POSE_NAMES = ['pick', 'windup', 'release', 'follow']
 TIMINGS = ['to_pick', 'pick_wait', 'to_windup', 'windup_hold', 'swing', 'follow']
+# Optional candle stop (poses.candle): the transfers go pick -> candle -> windup and follow -> candle -> pick
+# (e.g. to flip the elbow high above the table, see tools/design_throw.py section 10). These timings then replace
+# to_windup; to_pick is still used for the very first move from wherever the arm stands to pick.
+CANDLE_TIMINGS = ['to_candle', 'candle_to_windup', 'follow_to_candle', 'candle_to_pick']
 ZERO = [0.0] * len(JOINTS)
 RESPONSE_TIMEOUT = 5.0   # s, max wait for any action server to accept/reject a goal
 STATUS = {GoalStatus.STATUS_SUCCEEDED: 'SUCCEEDED', GoalStatus.STATUS_ABORTED: 'ABORTED',
@@ -254,8 +258,8 @@ class ThrowConfig(Node):
     Never creates action clients, so on its own it can't move anything.
     """
 
-    def __init__(self, name='throw_node'):
-        super().__init__(name)
+    def __init__(self, name='throw_node', **node_kwargs):
+        super().__init__(name, **node_kwargs)      # node_kwargs: e.g. context= (tests)
         self.log = self.get_logger()
         self.notes = []          # warnings from the checks (also printed by check_throw)
         self.load_parameters()
@@ -272,6 +276,34 @@ class ThrowConfig(Node):
             raise Abort(f"parameter '{name}' missing: run with --ros-args --params-file <throw_*.yaml>")
         except InvalidParameterTypeException as e:
             raise Abort(f"parameter '{name}' has the wrong type (write 3.0, not 3): {e}")
+
+    def optional_param(self, name, ptype):
+        """Declare and read a parameter that may be missing: None if the YAML does not set it."""
+        try:
+            self.declare_parameter(name, ptype)
+            return self.get_parameter(name).value
+        except ParameterUninitializedException:
+            return None
+        except InvalidParameterTypeException as e:
+            raise Abort(f"parameter '{name}' has the wrong type: {e}")
+
+    def transfer_legs(self, route):
+        """Rest-to-rest legs of a transfer: [(label, start pose, target name, duration)].
+        route 'to_windup' starts at pick, 'to_pick' at follow (the swing's end)."""
+        p, t = self.poses, self.timing
+        if route == 'to_windup':
+            legs = ([('candle', t['to_candle']), ('windup', t['candle_to_windup'])] if self.candle
+                    else [('windup', t['to_windup'])])
+            start = 'pick'
+        else:
+            legs = ([('candle', t['follow_to_candle']), ('pick', t['candle_to_pick'])] if self.candle
+                    else [('pick', t['to_pick'])])
+            start = 'follow'
+        out = []
+        for name, duration in legs:
+            out.append((f'{start} -> {name}', p[start], name, duration))
+            start = name
+        return out
 
     def load_parameters(self):
         need_float, need_list = Parameter.Type.DOUBLE, Parameter.Type.DOUBLE_ARRAY
@@ -291,7 +323,13 @@ class ThrowConfig(Node):
         self.gripper_timeout = self.param('gripper.timeout', 5.0)
         self.trigger_mode = self.param('release.trigger', 'joint_states')
         self.poses = {n: list(self.param(f'poses.{n}', need_list)) for n in POSE_NAMES}
-        self.timing = {n: self.param(f'timing.{n}', need_float) for n in TIMINGS}
+        candle = self.optional_param('poses.candle', need_list)
+        self.candle = candle is not None
+        if self.candle:
+            self.poses['candle'] = list(candle)
+        names = [n for n in TIMINGS if not (self.candle and n == 'to_windup')]
+        names += CANDLE_TIMINGS if self.candle else []
+        self.timing = {n: self.param(f'timing.{n}', need_float) for n in names}
         # Release velocity per joint (rad/s). Joints not in SWING_JOINTS are always 0.
         self.release_vel = list(ZERO)
         for joint in SWING_JOINTS:
@@ -374,18 +412,18 @@ class ThrowConfig(Node):
 
         if errors:
             raise Abort('bad config:\n  ' + '\n  '.join(errors))
-        for what, a, b in (('pick -> windup', self.poses['pick'], w),
-                           ('follow -> pick', f, self.poses['pick'])):
-            for joint, d in big_turns(a, b):
+        legs = self.transfer_legs('to_windup') + self.transfer_legs('to_pick')
+        for what, a, name, _ in legs:
+            for joint, d in big_turns(a, self.poses[name]):
                 notes.append(f'{what}: {joint} turns {math.degrees(d):+.0f} deg (> 180). '
                              f'Pose recorded one turn (360 deg) off?')
         self.notes = notes
         for note in notes:
             self.log.warn(note)
 
-        # Rest-to-rest moves whose start pose we already know
-        self.check_move_speed(self.poses['pick'], w, self.timing['to_windup'], 'pick -> windup')
-        self.check_move_speed(f, self.poses['pick'], self.timing['to_pick'], 'follow -> pick')
+        # Rest-to-rest moves whose start pose we already know (each leg stops: candle too)
+        for what, a, name, duration in legs:
+            self.check_move_speed(a, self.poses[name], duration, what)
         self.log.info(
             f'Config OK: {self.cycles} cycle(s), swing {t_swing:.2f} s + follow {t_follow:.2f} s, '
             f'peak swing speed {self.swing_peak:.2f} rad/s (limit {self.max_vel}), '
@@ -545,6 +583,20 @@ class ThrowNode(ThrowConfig):
         self.log.info(f'Arm -> {name} ({duration:.1f} s, peak {peak:.2f} rad/s)')
         self.run_arm([point(target, ZERO, duration)], f'move to {name}')
 
+    def move_route(self, route):
+        """Transfer to windup or back to pick, through the candle if poses.candle is set: ONE trajectory whose
+        points all have zero velocity -> the arm stops briefly at the candle (each leg rest-to-rest)."""
+        prev, t, points, parts = self.current_arm_positions(), 0.0, [], []
+        for _, _, name, duration in self.transfer_legs(route):
+            target = self.poses[name]
+            peak = self.check_move_speed(prev, target, duration, f'move to {name}')
+            t += duration
+            points.append(point(target, ZERO, t))
+            parts.append(f'{name} ({duration:.1f} s, peak {peak:.2f} rad/s)')
+            prev = target
+        self.log.info('Arm -> ' + ' -> '.join(parts))
+        self.run_arm(points, 'move to ' + self.transfer_legs(route)[-1][2])
+
     def stop_arm(self):
         """Cancel a running arm goal (Ctrl+C / crash). The controller then holds the current position."""
         future = self.arm_send_future
@@ -676,9 +728,9 @@ class ThrowNode(ThrowConfig):
             self.log.info(f'Gripper open, waiting {self.timing["pick_wait"]:.1f} s for the ball')
             time.sleep(self.timing['pick_wait'])
         self.close_gripper()
-        self.move_arm('windup', self.timing['to_windup'])
+        self.move_route('to_windup')
         self.swing()
-        self.move_arm('pick', self.timing['to_pick'])
+        self.move_route('to_pick')
 
     def run(self):
         self.move_arm('pick', self.timing['to_pick'])
