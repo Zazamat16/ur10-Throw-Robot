@@ -12,7 +12,7 @@ import rclpy
 import rclpy.context
 import rclpy.logging
 from throw_robot.throw_node import (Abort, big_turns, crossing_time, cubic, hardware_kind, ReleasePredictor,
-                                    robot_refusal, SwingPlan, ThrowConfig, ThrowNode)
+                                    robot_refusal, SwingPlan, ThrowConfig, ThrowNode, trigger_joint)
 
 
 def node_with_gripper_result(status, stalled, reached_goal, position):
@@ -185,6 +185,13 @@ def test_crossing_time_interpolates_both_directions():
     assert crossing_time([(0.0, 0.0), (1.0, 1.0)], 5.0, 1.0) is None
 
 
+def test_trigger_joint_is_shoulder_lift_unless_it_stands_still():
+    w = [4.45, -1.0, 0.5, -3.0, 4.71, 3.09]
+    assert trigger_joint(w, [4.45, -0.9, 1.5, -2.0, 4.71, 3.09]) == 'shoulder_lift_joint'   # lift moves 0.1
+    assert trigger_joint(w, [4.45, -1.0, 0.9, -2.0, 4.71, 3.09]) == 'wrist_1_joint'         # lift still
+    assert trigger_joint(w, [4.45, -1.01, 1.5, -2.9, 4.71, 3.09]) == 'elbow_joint'          # elbow toss
+
+
 def test_big_turns_flags_a_pose_one_turn_off():
     pick = [4.45, -1.19, 2.13, -2.39, 4.71, 3.09]
     sim_placeholder = [0.0, -2.20, 2.00, -1.57, -1.57, 0.0]
@@ -257,6 +264,16 @@ def test_flip_configs_route_through_the_flip_and_stay_under_the_ceiling(name, li
     assert len(c['heights']) == 6
     assert all(e['high'] <= c['max_height'] == 1.55 for e in c['heights'].values())
     assert 0.0 < max(e['res'] for e in c['heights'].values()) < 0.01  # sampling resolution < 1 cm
+
+
+@pytest.mark.parametrize('name,limit', [('throw_lab_toss.yaml', 1.1), ('throw_lab_toss_slow.yaml', 1.0)])
+def test_toss_configs_need_no_flip_and_stay_under_the_ceiling(name, limit):
+    c = load_config(name)
+    assert not c['flip'] and c['peak'] <= limit
+    assert c['legs']['to_windup'] == [('pick -> windup', 'windup', c['timing']['to_windup'])]
+    # elbow up (positive) in every swing pose with a margin from the stretched-arm singularity
+    assert all(c['poses'][k][2] >= 0.2 for k in ('pick', 'windup', 'release', 'follow'))
+    assert max(e['high'] for e in c['heights'].values()) <= c['max_height']
 
 
 def test_slow_flip_config_has_the_same_poses_as_the_fast_one():

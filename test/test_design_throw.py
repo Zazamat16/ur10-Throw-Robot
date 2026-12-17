@@ -155,7 +155,7 @@ def test_search_finds_a_design_that_hits_and_respects_the_limits():
         assert d['usage'] <= 1.0 and d['speed'] <= lim['tool_speed']
         for k in (0, 4, 5):                                             # pan, wrist_2, wrist_3 fixed
             assert d['windup'][k] == d['release'][k] == d['follow'][k] == PICK[k]
-        assert d['T'] / 2 > ctx['latency']
+        assert d['T'] > ctx['latency'] + dt.TRIGGER_MARGIN                # open goes out after the start
         for k in dt.PLANAR:                                             # throw_node accepts the splines
             lo, hi, vmax = throw_node.cubic(d['windup'][k], 0.0, d['release'][k], d['qd'][k], d['T'])
             assert lo >= min(d['windup'][k], d['release'][k]) - 1e-6
@@ -412,3 +412,66 @@ def test_node_trigger_offset():
     assert dt.node_trigger_offset(ctx, d) == pytest.approx(off, abs=1e-9)
     ctx['latency'] = 0.0
     assert dt.node_trigger_offset(ctx, d) == 0.0
+
+
+# ---------------------------------------------------------------- reach and toss (section 11)
+def toss_context(**toss):
+    """Toss context on a small grid around the documented 0.5 m design (release lift -1.09, elbow +0.46,
+    wrist_1 -3.43 = pick wrist_1 - 1.04): seconds instead of ~1.5 min."""
+    with open(CONFIG) as f:
+        cfg = yaml.safe_load(f)
+    cfg['style'] = 'toss'
+    cfg['toss'].update(lift=[-1.3, -0.9, 0.05], elbow=[0.3, 0.75, 0.05], wrist_1=[-1.3, -0.8, 0.1])
+    cfg['toss'].update(toss)
+    return dt.make_context(cfg, os.path.dirname(CONFIG)), cfg
+
+
+def test_batched_kinematics_and_minmax_equal_the_scalar_versions():
+    rng = np.random.default_rng(4)
+    Q = rng.uniform(-3, 3, size=(50, 6))
+    ctx, _ = toss_context()
+    J, s0, z0, _ = dt.planar_jacobian_batch(ctx['arm'], Q, ctx['plane'])
+    for k in range(len(Q)):
+        jac, p = dt.planar_jacobian(ctx['arm'], Q[k], ctx['plane'])
+        assert J[k] == pytest.approx(jac, abs=1e-12) and (s0[k], z0[k]) == pytest.approx(ctx['plane'].sz(p))
+    jac, v = rng.normal(size=(100, 2, 3)), rng.normal(size=(100, 2))
+    expect = [dt.solve_joint_velocities(jac[k], v[k], np.ones(3), 'minmax') for k in range(100)]
+    assert dt.minmax_batch(jac, v) == pytest.approx(np.array(expect), abs=1e-9)
+
+
+def test_trigger_joint_rule_is_the_same_as_throw_node():
+    throw_node = pytest.importorskip('throw_robot.throw_node')
+    rng = np.random.default_rng(6)
+    for _ in range(200):
+        w = rng.uniform(-3, 3, 6)
+        r = w.copy()
+        r[dt.PLANAR] += rng.choice([0.0, 0.03, 0.3, 1.0], size=3) * rng.choice([-1, 1], size=3)
+        assert dt.JOINTS[dt.trigger_index(w, r)] == throw_node.trigger_joint(list(w), list(r))
+
+
+def test_elbow_only_toss_swings_the_ball_into_the_table():
+    # Documented 2026-12-17: an elbow-only toss to 0.5-0.7 m needs >= 2.36 rad/s and every such pose (that keeps
+    # |elbow| >= 0.2) needs a windup that puts the ball below the table -> nothing survives the screening
+    ctx, _ = toss_context(joint_sets=['elbow'], lift=[-3.14, 0.0, 0.1], elbow=[-3.14, 3.14, 0.1],
+                          wrist_1=[-3.14, 3.14, 0.2])
+    assert dt.toss_screen(ctx, dt.toss_grid(ctx))['elbow'] == []
+
+
+def test_toss_hits_the_target_without_flip_and_within_the_rules():
+    ctx, cfg = toss_context()
+    designs, limit, summary, _, _ = dt.search_toss(ctx, cfg)
+    assert designs and limit <= 1.2                                     # documented: 1.2 rad/s needed
+    d = designs[0]
+    assert d['toss_joints'] == 'all three' and d['peak'] <= limit
+    assert d.get('flip') is None and not ctx['pick_changed']            # elbow-up all cycle: no flip
+    assert abs(dt.miss(ctx, d['release'], d['qd'])) < 1e-6              # hits the funnel
+    assert ctx['min_flight'] <= ctx['s_target'] - d['s0'] <= ctx['max_flight'] + 1e-9
+    assert all(d[k][dt.ELBOW] >= ctx['min_elbow'] for k in ('windup', 'release', 'follow'))
+    assert d['exit_angle'] < 90.0                                       # not into the palm
+    assert dt.spread(ctx, d, 0.05) < 0.10                               # far below the flip swing's 24 cm
+    for name, S in dt.cycle_moves(ctx, d):
+        assert ctx['geometry'].extremes(S)['high'] <= ctx['max_height'], name
+    p = yaml.safe_load(yaml.dump(dt.params_file(ctx, d, limit), Dumper=dt._ParamsDumper))
+    p = p['throw_node']['ros__parameters']
+    assert 'flip' not in p['poses'] and 'to_windup' in p['timing']
+    assert p['arm']['max_joint_velocity'] == limit

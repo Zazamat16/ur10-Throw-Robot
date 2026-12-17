@@ -37,7 +37,19 @@ from throw_robot.arm_geometry import (ArmGeometry, hermite_samples, LABEL, line_
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
           'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
 SWING_JOINTS = ['shoulder_lift_joint', 'elbow_joint', 'wrist_1_joint']  # only these may move in the swing
-TRIGGER_JOINT = 'shoulder_lift_joint'   # its position decides when the gripper opens
+MIN_TRIGGER_TRAVEL = 0.05               # rad: the trigger joint must travel at least this far in the swing
+
+
+def trigger_joint(windup, release):
+    """The joint whose position decides when the gripper opens: shoulder_lift if it travels >= 0.05 rad from
+    windup to release (every big-swing config), else the swing joint that travels the most (an elbow-only or
+    elbow + wrist_1 toss: shoulder_lift stands still there)."""
+    def travel(j):
+        k = JOINTS.index(j)
+        return abs(release[k] - windup[k])
+    if travel('shoulder_lift_joint') >= MIN_TRIGGER_TRAVEL:
+        return 'shoulder_lift_joint'
+    return max(SWING_JOINTS, key=travel)
 TRIGGERS = ('joint_states', 'feedback')
 POSE_NAMES = ['pick', 'windup', 'release', 'follow']
 TIMINGS = ['to_pick', 'pick_wait', 'to_windup', 'windup_hold', 'swing', 'follow']
@@ -438,11 +450,13 @@ class ThrowConfig(Node):
                                  f'For max speed at release use >= '
                                  f'{1.5 * abs(r[i] - w[i]) / t_swing:.2f} rad/s.')
 
-        # Release trigger on the shoulder_lift position
-        i = JOINTS.index(TRIGGER_JOINT)
+        # Release trigger on the position of one swing joint (shoulder_lift unless it stands still)
+        self.trigger_joint = trigger_joint(w, r)
+        i = JOINTS.index(self.trigger_joint)
         travel = r[i] - w[i]
-        if abs(travel) < 0.05:
-            errors.append(f'{TRIGGER_JOINT} must move during the swing (it triggers the release)')
+        if abs(travel) < MIN_TRIGGER_TRAVEL:
+            errors.append(f'no swing joint travels >= {MIN_TRIGGER_TRAVEL} rad windup -> release: nothing can '
+                          f'trigger the release')
         self.direction = 1.0 if travel > 0 else -1.0
         # Open point at 100 % speed = where the PLANNED spline is `latency` s before the release (not
         # release - v * latency: the arm is usually still accelerating, that would open late).
@@ -488,7 +502,7 @@ class ThrowConfig(Node):
         self.log.info(
             f'Config OK: {self.cycles} cycle(s), swing {t_swing:.2f} s + follow {t_follow:.2f} s, '
             f'peak swing speed {self.swing_peak:.2f} rad/s (limit {self.max_vel}), '
-            f'release trigger ({self.trigger_mode}) {TRIGGER_JOINT} = {self.trigger:+.4f} rad '
+            f'release trigger ({self.trigger_mode}) {self.trigger_joint} = {self.trigger:+.4f} rad '
             f'(release pose {r[i]:+.4f}, latency {self.latency} s); highest point {top[1]["high"]:.3f} m '
             f'({LABEL[top[1]["high_part"]]}, {top[0]}) <= safety.max_height {self.max_height} m')
 
@@ -574,7 +588,7 @@ class ThrowNode(ThrowConfig):
         st = self.release_state
         if st is None:
             return
-        k = msg.name.index(TRIGGER_JOINT)
+        k = msg.name.index(self.trigger_joint)
         stamp, p = stamp_sec(msg.header.stamp), msg.position[k]
         vel = msg.velocity[k] if len(msg.velocity) > k else None
         st['trace'].append((stamp, p, vel))
@@ -613,10 +627,10 @@ class ThrowNode(ThrowConfig):
         if 't_predicted' in st:
             msg += (f'\n         predicted open time t={st["t_predicted"] - st["t0"]:.4f} s '
                     f'(send - predicted = {(st["t_send"] - st["t_predicted"]) * 1000:+.2f} ms), '
-                    f'from sample {TRIGGER_JOINT}={st["sample"][1]:+.4f} rad at {st["sample"][2] or 0:+.3f} rad/s')
+                    f'from sample {self.trigger_joint}={st["sample"][1]:+.4f} rad at {st["sample"][2] or 0:+.3f} rad/s')
             if st['predictor'].scaling is not None:
                 msg += f', speed scaling {st["predictor"].scaling:.2f}'
-        msg += (f'\n         {TRIGGER_JOINT} at send: {p_now:+.4f} rad (last sample {p:+.4f}, '
+        msg += (f'\n         {self.trigger_joint} at send: {p_now:+.4f} rad (last sample {p:+.4f}, '
                 f'{(st["t_send"] - stamp) * 1000:.1f} ms old)')
         self.log.info(msg)
 
@@ -726,7 +740,7 @@ class ThrowNode(ThrowConfig):
         points = [point(w, ZERO, t_hold),                    # start at rest at windup
                   point(r, self.release_vel, t_release),     # pass release at the given speed
                   point(f, ZERO, t_end)]                     # stop at follow-through
-        i = JOINTS.index(TRIGGER_JOINT)
+        i = JOINTS.index(self.trigger_joint)
         st = {'mode': self.trigger_mode, 'open_future': None, 'trace': [], 'feedbacks': 0,
               'armed': False, 'timer': None,
               'predictor': ReleasePredictor(r[i], self.trigger, self.direction, self.latency,
@@ -737,7 +751,7 @@ class ThrowNode(ThrowConfig):
             if st['mode'] != 'feedback':
                 return
             fb = msg.feedback
-            pos = fb.actual.positions[fb.joint_names.index(TRIGGER_JOINT)]
+            pos = fb.actual.positions[fb.joint_names.index(self.trigger_joint)]
             past = self.direction * (pos - self.trigger) >= 0.0   # works for both swing directions
             if not st['armed']:
                 st['armed'] = not past          # only arm after seeing the windup side
@@ -759,7 +773,7 @@ class ThrowNode(ThrowConfig):
         self.report_release(st, r[i])
 
         if st['open_future'] is None:
-            raise Abort(f'swing finished but {TRIGGER_JOINT} never reached the open point '
+            raise Abort(f'swing finished but {self.trigger_joint} never reached the open point '
                         f'(armed={st["armed"] or st["predictor"].armed}): gripper NOT opened, '
                         f'ball may still be in the gripper')
         status, res = self.gripper_result(st['open_future'], 'release')

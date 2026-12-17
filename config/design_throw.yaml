@@ -76,6 +76,31 @@ pick:
     wrist_1: [-6.28, 6.28, 0.05]      # wrist_1 grid
     min_clearance: 0.25               # m: at the flip pose every point from the forearm to the ball above the table
 
+# Reach and toss (--style toss; tool section 11), compared with the swing above by --style compare.
+# Reach toward the target and toss with the elbow (+ wrist_1; shoulder_lift only if no 1-/2-joint toss exists).
+# shoulder_pan = the pick's (the throwing plane goes through the target), wrist_2 / wrist_3 fixed.
+# Target = the return-mechanism funnel (target.distance 1.5 m, at table height). The table edge is at 1.0 m; the
+# clearance rules below treat the base plane as table EVERYWHERE (conservative beyond the edge).
+toss:
+  joint_sets: [elbow, elbow+wrist_1, all three]   # tried in this order; 'all three' only if the others fail
+  elbow_branch: positive     # = the current pick (elbow +2.13): then no elbow flip is needed
+  min_elbow: 0.2             # rad: |elbow| on the WHOLE swing (margin from the stretched-arm singularity)
+  min_flight_distance: 0.5   # m: OUR OWN rule (agree with the supervisor); --style compare tries 0.3 / 0.5 / 0.7
+  # REACH: the flight may be at most this much longer than min_flight_distance (release out near the target;
+  # 0.5 m -> ball released 0.8-1.0 m from the base axis = at the table edge). Without it the lowest-speed "toss"
+  # walks back to the base and throws overhand from 1.5 m high (2026-12-17: 1.29 m flight, 20 cm spread).
+  max_extra_flight: 0.2      # m
+  # swing / follow time: shortest = smallest windup the acceleration limit allows (a toss); longest = like the
+  # big swing (lowest acceleration; 2026-12-17 that made the "toss" wind up 0.4 m behind the base, over the top)
+  swing: shortest
+  min_clearance: 0.10        # m: forearm..ball housings above the table along the swing (3D)
+  max_joint_velocity: 1.0    # rad/s: throw_lab.yaml's limit. If no toss fits: the lowest limit any toss needs
+  lift: [-3.14, 0.0, 0.05]       # shoulder_lift grid of the release pose
+  elbow: [-3.14, 3.14, 0.05]     # cut to elbow_branch and min_elbow
+  wrist_1: [-3.14, 3.14, 0.1]    # RELATIVE to the pick's wrist_1
+  angle_deg: [-30.0, 60.0, 5.0]  # release angles for 2/3 joints (elbow only: the pose decides the angle)
+  per_angle: 20                  # screened candidates per joint set and 5-deg angle bucket that get the full check
+
 swing:
   # v*T / distance of the windup->release and release->follow splines, each in [1.5, 3] (throw_node rule):
   #   2.0 = constant acceleration (straight speed ramp), 1.5 = no acceleration AT the release (speed peak there:

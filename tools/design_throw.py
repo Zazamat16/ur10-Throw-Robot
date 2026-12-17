@@ -54,13 +54,24 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the package root
 from throw_robot.arm_geometry import (ArmGeometry, hermite_samples, LABEL, line_samples,  # noqa: E402
-                                      pan_problem, PARTS, REACH_PARTS, STEP)
+                                      pan_problem, REACH_PARTS, STEP)
 
 G = 9.81                     # m/s^2
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
           'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
 PLANAR = [1, 2, 3]           # shoulder_lift, elbow, wrist_1: the only joints throw_node may move in the swing
-LIFT, ELBOW = 1, 2           # throw_node triggers the release on the shoulder_lift position (TRIGGER_JOINT)
+LIFT, ELBOW, WRIST1 = 1, 2, 3
+MIN_TRIGGER_TRAVEL = 0.05     # rad, = throw_node: the trigger joint must travel this far windup -> release
+TRIGGER_MARGIN = 0.1          # s: the open command goes out >= this long after the swing starts (section 6)
+
+
+def trigger_index(windup, release):
+    """= throw_node.trigger_joint(): the joint whose position triggers the release. shoulder_lift if it travels
+    >= 0.05 rad, else the swing joint (lift / elbow / wrist_1) that travels the most (a toss)."""
+    travel = np.abs(np.asarray(release, dtype=float) - np.asarray(windup, dtype=float))
+    if travel[LIFT] >= MIN_TRIGGER_TRAVEL:
+        return LIFT
+    return PLANAR[int(np.argmax(travel[PLANAR]))]
 POSITION_LIMITS = [(-2 * math.pi, 2 * math.pi)] * 6
 POSITION_LIMITS[ELBOW] = (-math.pi, math.pi)      # UR10e elbow: +-180 deg (ur_description joint_limits.yaml)
 
@@ -156,6 +167,34 @@ class Arm:
             axis_frames.append(t)
             t = t @ rot_z(q[i])
         return axis_frames, t @ WRIST3_TO_TOOL0
+
+    def frames_batch(self, Q):
+        """frames() for n poses at once: (axis_frames (n, 6, 4, 4), tool0 (n, 4, 4)). Same chain, numpy-batched
+        (the toss search screens ~10^5 release poses)."""
+        Q = np.atleast_2d(np.asarray(Q, dtype=float))
+        n = len(Q)
+
+        def rz(theta):
+            m = np.zeros((n, 4, 4))
+            c, s = np.cos(theta), np.sin(theta)
+            m[:, 0, 0], m[:, 0, 1], m[:, 1, 0], m[:, 1, 1] = c, -s, s, c
+            m[:, 2, 2] = m[:, 3, 3] = 1.0
+            return m
+
+        t = np.broadcast_to(np.eye(4), (n, 4, 4)).copy()
+        axes = []
+        if self.origins is None:
+            for i in range(6):
+                axes.append(t)
+                const = (trans(0.0, 0.0, UR10E_DH['d'][i]) @ trans(UR10E_DH['a'][i], 0.0, 0.0)
+                         @ rot_x(UR10E_DH['alpha'][i]))
+                t = t @ rz(Q[:, i]) @ const
+            return np.stack(axes, axis=1), t
+        for i, origin in enumerate(self.origins):
+            t = t @ origin
+            axes.append(t)
+            t = t @ rz(Q[:, i])
+        return np.stack(axes, axis=1), t @ WRIST3_TO_TOOL0
 
     def tcp(self, q):
         _, tool0 = self.frames(q)
@@ -386,6 +425,33 @@ def planar_jacobian(arm, q, plane):
     return jac, p
 
 
+def planar_jacobian_batch(arm, Q, plane):
+    """planar_jacobian() for n poses: J (n, 2, 3), ball point s0, z0 (n,), gripper axis (tool0 z) in plane
+    coordinates (n, 2)."""
+    A, T0 = arm.frames_batch(Q)
+    p = T0[:, :3, 2] * arm.tcp_offset + T0[:, :3, 3]
+    jac = np.zeros((len(p), 2, 3))
+    for c, k in enumerate(PLANAR):
+        v = np.cross(A[:, k, :3, 2], p - A[:, k, :3, 3])
+        jac[:, 0, c], jac[:, 1, c] = v @ plane.u, v[:, 2]
+    axis = np.stack([T0[:, :3, 2] @ plane.u, T0[:, 2, 2]], axis=1)
+    return jac, p @ plane.u, p[:, 2], axis
+
+
+def release_speed_batch(ds, dz, alpha):
+    """release_speed() for arrays (alpha scalar or array); NaN where the target can't be hit descending."""
+    ds, dz, alpha = np.broadcast_arrays(np.asarray(ds, float), np.asarray(dz, float), np.asarray(alpha, float))
+    c = np.cos(alpha)
+    denom = 2.0 * c ** 2 * (ds * np.tan(alpha) - dz)
+    ok = (ds > 0.0) & (denom > 0.0) & (c > 0.05)
+    v = np.full(ds.shape, np.nan)
+    v[ok] = np.sqrt(G * ds[ok] ** 2 / denom[ok])
+    with np.errstate(invalid='ignore', divide='ignore'):
+        rising = v * np.sin(alpha) - G * ds / (v * c) > 1e-12      # still going up at the target: useless
+    v[rising] = np.nan
+    return v
+
+
 def solve_joint_velocities(jac, v, limits, mode='minmax'):
     """Joint velocities of (shoulder_lift, elbow, wrist_1) giving the in-plane tool velocity v = (v_s, v_z)."""
     if mode == 'lift_elbow':
@@ -432,9 +498,11 @@ def solve_joint_velocities(jac, v, limits, mode='minmax'):
 # in joint space. Poses:   windup = release - qd T / k,    follow = release + qd T_f / k_f.
 # T (T_f) = the LONGEST time in limits.swing_time (follow_time) that keeps the accelerations below
 # limits.joint_acceleration, every pose along the way inside the joint limits and clear of the base plane, the
-# wall behind and the upper arm, and that keeps the release trigger working: shoulder_lift must travel >= 0.05 rad
-# and the latency-compensated trigger point (release - qd * latency) must still lie after the windup pose,
-# i.e. T > k * latency.
+# wall behind and the upper arm, and that keeps the release trigger working: the trigger joint (shoulder_lift,
+# or for a toss the swing joint that travels most) must travel >= 0.05 rad, and the open command (sent `latency`
+# before the release on the PLANNED spline) must come after the arm has started moving: T > latency + 0.1 s.
+# (Until 2026-12-17 the rule was T > k * latency, from the old constant-speed trigger whose open POSITION
+# release - qd * latency had to lie after the windup. throw_node itself only refuses latency >= T.)
 def accel_factors(k_w, k_f):
     """Largest |joint acceleration| as a multiple of |qd|/T (windup) and |qd|/T_f (follow)."""
     return max(abs(2 * (3 / k_w - 1)), abs(4 - 6 / k_w)), max(abs(6 / k_f - 4), abs(2 - 6 / k_f))
@@ -446,6 +514,9 @@ def pose_problem(ctx, q, no_height=()):
     for i, (lo, hi) in enumerate(POSITION_LIMITS):
         if not lo <= q[i] <= hi:
             return f'{JOINTS[i]} outside its limits'
+    sign = branch_sign(ctx.get('branch'))
+    if ctx.get('min_elbow') is not None and (q[ELBOW] * sign if sign else abs(q[ELBOW])) < ctx['min_elbow']:
+        return 'elbow too straight (toss.min_elbow: keep away from the stretched-arm singularity)'
     pts = ctx['arm'].points(q)
     lim = ctx['limits']
     for name, p in pts.items():
@@ -499,15 +570,36 @@ def choose_time(ctx, q_release, qd6, segment):
     factor = accel_factors(k_w, k_f)[0 if segment == 'swing' else 1]
     peak = float(np.max(np.abs(qd6)))
     reason = 'no time in range'
+    def stop(why):                     # shorter times can't help any more: report why the longer ones failed
+        return None, None, why if reason == 'no time in range' else f'{reason} (every longer time); {why}'
+
+    if ctx.get('toss', {}).get('swing', 'shortest') == 'shortest' and ctx.get('style') == 'toss':
+        # reach and toss: the SHORTEST time the acceleration limit and the trigger allow = the smallest windup /
+        # follow motion (a toss, not a big swing). Longer times only if the short path is blocked.
+        for T in np.arange(lo, hi + 1e-9, lim['time_step']):
+            T = round(float(T), 3)
+            if factor * peak / T > lim['joint_acceleration']:
+                reason = 'acceleration > limits.joint_acceleration'
+                continue
+            if segment == 'swing' and (float(np.max(np.abs(qd6[PLANAR]))) * T / k < MIN_TRIGGER_TRAVEL
+                                       or T <= ctx['latency'] + TRIGGER_MARGIN):
+                reason = 'swing too short for the release trigger / gripper latency'
+                continue
+            q_end = q_release + sign * qd6 * T / k
+            reason = path_problem(ctx, q_release, q_end)
+            if reason is None:
+                return T, q_end, None
+        return None, None, reason
+
     for T in np.arange(hi, lo - 1e-9, -lim['time_step']):
         T = round(float(T), 3)
         if factor * peak / T > lim['joint_acceleration']:
-            return None, None, 'acceleration > limits.joint_acceleration'
+            return stop('acceleration > limits.joint_acceleration')
         if segment == 'swing':
-            if abs(qd6[LIFT]) * T / k < 0.05:
-                return None, None, 'shoulder_lift travels < 0.05 rad (release trigger needs it)'
-            if T <= k * ctx['latency']:
-                return None, None, 'swing too short for the gripper latency (need T > vt_ratio * latency)'
+            if float(np.max(np.abs(qd6[PLANAR]))) * T / k < MIN_TRIGGER_TRAVEL:
+                return stop('no swing joint travels >= 0.05 rad (the release trigger needs one)')
+            if T <= ctx['latency'] + TRIGGER_MARGIN:
+                return stop('swing too short for the gripper latency (need T > latency + 0.1 s)')
         q_end = q_release + sign * qd6 * T / k
         reason = path_problem(ctx, q_release, q_end)
         if reason is None:
@@ -602,11 +694,13 @@ def node_trigger_offset(ctx, d):
     lat = ctx['latency']
     if lat <= 0.0:
         return 0.0
-    r, sign = d['release'][LIFT], math.copysign(1.0, d['qd'][LIFT])
+    windup = d['windup'] if 'windup' in d else state_at(d, -d['T'])[0]
+    k = trigger_index(windup, d['release'])
+    r, sign = d['release'][k], math.copysign(1.0, d['qd'][k])
 
     def f(t):
         q, qd = state_at(d, t)
-        return sign * (q[LIFT] + qd[LIFT] * lat - r)
+        return sign * (q[k] + qd[k] * lat - r)
 
     lo, hi = -d['T'], 0.0                   # f(lo) < 0 (at the windup, at rest), f(0) = |v| L > 0
     for _ in range(60):
@@ -737,6 +831,11 @@ def complete_design(ctx, d, transfers=True):
         why = ceiling_problem(ctx, what, lambda step, k=k: swing_moves(ctx, d, step)[k][1])
         if why:
             d['problem'] = f'swing above max_height ({why})'
+            return d
+    if ctx.get('swing_clearance') is not None:        # toss: housings near the table, checked in 3D
+        low = min(ctx['geometry'].extremes(S)['low'] for _, S in swing_moves(ctx, d, COARSE_STEP))
+        if low < ctx['swing_clearance']:
+            d['problem'] = 'swing: forearm..ball below toss.min_clearance above the table'
             return d
     if transfers:
         add_transfers(ctx, d)
@@ -1161,6 +1260,324 @@ def plot_strategies(rows, path):
 # ---------------------------------------------------------------------------------------------------------------
 # 9. Output
 # ---------------------------------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------------------------
+# 11. Reach and toss (--style toss)
+# ---------------------------------------------------------------------------------------------------------------
+# Instead of the big swing: reach toward the target and toss with as few joints as possible. shoulder_pan stays
+# the pick's (the throwing plane goes through the target, section 2), wrist_2 / wrist_3 stay fixed. Joint sets,
+# in this order of preference (toss.joint_sets):
+#   elbow          only the elbow turns. The ball point then moves perpendicular to the line elbow axis -> ball,
+#                  v = qd_e * (w_e x (p - o_e)) = qd_e * J_e: the release DIRECTION is fixed by the pose, so the
+#                  angle alpha is a RESULT (atan2 of J_e, pointed forward), the speed comes from section 4 and
+#                  qd_e = v / |J_e|.
+#   elbow+wrist_1  two joints, two equations (v_s, v_z) = [J_e J_w1] (qd_e, qd_w1): exactly one solution for
+#                  every release angle -> searched over toss.angle_deg.
+#   all three      shoulder_lift too (search.velocity_mode, minmax): ONLY if no 1- or 2-joint toss exists.
+# Release poses: grid shoulder_lift x elbow x wrist_1 (wrist_1 decides where the ball sits relative to the elbow
+# axis, i.e. the toss direction; searched relative to the pick's wrist_1). Rules on top of every swing-search
+# check (joint and tool speed limits, spline rule, min_height / max_behind / self distance, ceiling and pan range
+# along the spline, transfers):
+#   * |elbow| >= toss.min_elbow on the WHOLE swing (windup, release, follow: the elbow never gets near the
+#     stretched-arm singularity and never changes sign -> no flip needed when the branch is the pick's);
+#   * horizontal flight between toss.min_flight_distance (our own rule: just dropping the ball into the funnel is
+#     not a throw) and that + toss.max_extra_flight (REACH toward the target: else the lowest-speed design walks
+#     back to the base and throws overhand from 1.5 m high);
+#   * forearm .. ball housings >= toss.min_clearance above the base plane (table) along the swing, in 3D;
+#   * the ball must not be thrown into the palm: angle between ball velocity and the gripper axis (tool0 z,
+#     fingertip direction) < 90 deg (reported as "exit angle");
+#   * the ball's flight stays below safety.max_height;
+#   * swing and follow take the SHORTEST time the acceleration limit and the trigger allow (toss.swing: shortest):
+#     a small windup, not a big swing. (The swing search takes the longest: lowest acceleration.)
+# Screening is batched (Arm.frames_batch: all ~10^5 poses at once); per joint set and 5-degree angle bucket the
+# toss.per_angle candidates with the lowest joint-speed use get windup / follow / times (section 6) and the
+# landing spread (section 7). Ranking: designs with peak joint speed <= toss.max_joint_velocity (default 1.0 =
+# throw_lab.yaml) by spread; if there is none, the LOWEST limit any toss needs (rounded up to 0.1 rad/s) and the
+# best spread within it.
+TOSS_SETS = {'elbow': [ELBOW], 'elbow+wrist_1': [ELBOW, WRIST1], 'all three': [LIFT, ELBOW, WRIST1]}
+
+
+def toss_grid(ctx):
+    spec, ref = ctx['toss'], ctx['q_ref_original']
+    lifts = np.arange(*_range(spec['lift']))
+    elbows = np.arange(*_range(spec['elbow']))
+    sign = branch_sign(ctx['branch'])
+    elbows = elbows[(elbows * sign if sign else np.abs(elbows)) >= spec['min_elbow']]
+    wrists = ref[WRIST1] + np.arange(*_range(spec['wrist_1']))          # relative to the pick's wrist_1
+    wrists = wrists[np.abs(wrists) <= 2 * math.pi]
+    L, E, W = np.meshgrid(lifts, elbows, wrists, indexing='ij')
+    Q = np.tile(ref, (L.size, 1))
+    Q[:, LIFT], Q[:, ELBOW], Q[:, WRIST1] = L.ravel(), E.ravel(), W.ravel()
+    return Q
+
+
+def minmax_batch(jac, v):
+    """solve_joint_velocities(..., np.ones(3), 'minmax') for n poses: the joint velocities (n, 3) with J qd = v
+    and the smallest max |qd| (same candidate enumeration along the null space, vectorized)."""
+    qd_p = np.einsum('nij,nj->ni', np.linalg.pinv(jac), v)
+    nv = np.cross(jac[:, 0, :], jac[:, 1, :])
+    lams = [np.zeros(len(v))]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        for i in range(3):
+            lams.append(np.where(np.abs(nv[:, i]) > 1e-12, -qd_p[:, i] / nv[:, i], np.nan))
+            for j in range(i + 1, 3):
+                for sign in (1.0, -1.0):
+                    den = nv[:, i] - sign * nv[:, j]
+                    lams.append(np.where(np.abs(den) > 1e-12, (sign * qd_p[:, j] - qd_p[:, i]) / den, np.nan))
+    lam = np.stack(lams, axis=1)                                             # (n, 10)
+    cand = qd_p[:, None, :] + lam[:, :, None] * nv[:, None, :]
+    worst = np.where(np.isnan(lam), np.inf, np.max(np.abs(cand), axis=2))
+    best = np.argmin(worst, axis=1)
+    return cand[np.arange(len(v)), best]
+
+
+def toss_swing_ok(ctx, q, qd, samples=5):
+    """Batched pre-check of the SHORTEST windup and follow the acceleration limit allows (the most likely to fit):
+    elbow margin + sign, joint limits, elbow / wrists / tool0 / ball above min_height and not more than max_behind
+    behind the base, at `samples` points per segment. The full check (choose_time) follows for the survivors."""
+    lim = ctx['limits']
+    k_w, k_f = ctx['vt_ratio']
+    f_w, f_f = accel_factors(k_w, k_f)
+    peak = np.max(np.abs(qd), axis=1)
+    t_w = np.maximum(f_w * peak / lim['joint_acceleration'], ctx['latency'] + TRIGGER_MARGIN + 0.05)
+    t_f = np.maximum(f_f * peak / lim['joint_acceleration'], lim['follow_time'][0])
+    ok = (t_w <= lim['swing_time'][1]) & (t_f <= lim['follow_time'][1])
+    sign = branch_sign(ctx['branch'])
+    for end in (q - qd * (t_w / k_w)[:, None], q + qd * (t_f / k_f)[:, None]):
+        for f in np.linspace(1.0 / samples, 1.0, samples):
+            x = q + (end - q) * f
+            e = x[:, ELBOW] * sign if sign else np.abs(x[:, ELBOW])
+            ok &= (e >= ctx['min_elbow']) & np.all(np.abs(x) <= 2 * math.pi, axis=1)
+            A, T0 = ctx['arm'].frames_batch(x)
+            pts = [A[:, k, :3, 3] for k in (2, 3, 4, 5)] + [T0[:, :3, 3], T0[:, :3, 2] * ctx['arm'].tcp_offset
+                                                             + T0[:, :3, 3]]
+            for pt in pts:
+                ok &= (pt[:, 2] >= lim['min_height']) & (pt @ ctx['plane'].u >= -lim['max_behind'])
+    return ok
+
+
+def toss_screen(ctx, Q, chunk=20000):
+    """Batched screening of release poses for every joint set. Returns {set: [(q, alpha, v, qd6, usage), ...]}
+    (the toss.per_angle best per 5-degree bucket, by joint-speed use)."""
+    lim, spec = ctx['limits'], ctx['toss']
+    jv = np.array(lim['joint_velocity'])
+    lo_a, hi_a, step_a = _range(spec['angle_deg'])
+    angles = np.radians(np.arange(lo_a, hi_a, step_a))
+    keep = {name: {} for name in ctx['toss']['joint_sets']}
+
+    def add(name, q, alpha, v, qd, axis):
+        v_s, v_z = v * np.cos(alpha), v * np.sin(alpha)
+        apex = z0c + np.where(v_z > 0, v_z ** 2 / (2 * G), 0.0)
+        usage = np.max(np.abs(qd) / jv, axis=1)
+        peak = np.max(np.abs(qd), axis=1)                 # ranking key: throw_node's limit is the same for all
+        exit_cos = (v_s * axis[:, 0] + v_z * axis[:, 1]) / np.maximum(v, 1e-9)
+        good = (np.isfinite(v) & (usage <= 1.0) & (v <= lim['tool_speed']) & (apex <= ctx['max_height'])
+                & (exit_cos > 0.0) & (np.degrees(alpha) >= lo_a - 1e-9) & (np.degrees(alpha) <= hi_a))
+        idx = np.flatnonzero(good)
+        if len(idx):                                      # swing pre-check only for the survivors (cost)
+            good[idx] = toss_swing_ok(ctx, q[idx], qd[idx])
+        for k in np.flatnonzero(good):
+            bucket = keep[name].setdefault(int(round(math.degrees(alpha[k] if np.ndim(alpha) else alpha) / 5)), [])
+            bucket.append((peak[k], q[k], float(alpha[k] if np.ndim(alpha) else alpha), float(v[k]), qd[k]))
+        for b, items in keep[name].items():                       # keep the buckets small while screening
+            if len(items) > 4 * spec['per_angle']:
+                items.sort(key=lambda x: x[0])
+                del items[spec['per_angle']:]
+
+    for c0 in range(0, len(Q), chunk):
+        q = Q[c0:c0 + chunk]
+        J, s0, z0, axis = planar_jacobian_batch(ctx['arm'], q, ctx['plane'])
+        ds, dz = ctx['s_target'] - s0, ctx['height'] - z0
+        ok = (ds >= ctx['min_flight']) & (ds <= ctx['max_flight']) & (z0 >= lim['min_height'])
+        q, J, ds, dz, axis, z0c = q[ok], J[ok], ds[ok], dz[ok], axis[ok], z0[ok]
+        if not len(q):
+            continue
+        if 'elbow' in keep:                                       # direction fixed by the pose
+            je = J[:, :, 1]
+            sg = np.where(je[:, 0] >= 0, 1.0, -1.0)               # forward (towards the target)
+            alpha = np.arctan2(sg * je[:, 1], sg * je[:, 0])
+            v = release_speed_batch(ds, dz, alpha)
+            qd = np.zeros((len(q), 6))
+            qd[:, ELBOW] = sg * v / np.linalg.norm(je, axis=1)
+            add('elbow', q, alpha, v, qd, axis)
+        for name in ('elbow+wrist_1', 'all three'):
+            if name not in keep:
+                continue
+            for a in angles:
+                v = release_speed_batch(ds, dz, a)
+                vv = np.stack([v * math.cos(a), v * math.sin(a)], axis=1)
+                qd = np.zeros((len(q), 6))
+                if name == 'elbow+wrist_1':
+                    M = J[:, :, 1:3]
+                    det = M[:, 0, 0] * M[:, 1, 1] - M[:, 0, 1] * M[:, 1, 0]
+                    det = np.where(np.abs(det) < 1e-6, np.nan, det)
+                    qd[:, ELBOW] = (M[:, 1, 1] * vv[:, 0] - M[:, 0, 1] * vv[:, 1]) / det
+                    qd[:, WRIST1] = (-M[:, 1, 0] * vv[:, 0] + M[:, 0, 0] * vv[:, 1]) / det
+                else:                                             # = toss_design's choice, batched
+                    qd[:, PLANAR] = minmax_batch(J, np.nan_to_num(vv))
+                v = np.where(np.all(np.isfinite(qd), axis=1), v, np.nan)
+                qd = np.nan_to_num(qd)
+                add(name, q, np.full(len(q), a), v, qd, axis)
+    out = {}
+    for name, buckets in keep.items():
+        out[name] = []
+        for items in buckets.values():
+            items.sort(key=lambda x: x[0])
+            out[name] += [(q, a, v, qd, u) for u, q, a, v, qd in items[:spec['per_angle']]]
+    return out
+
+
+def toss_design(ctx, q, alpha, v, qd6, name):
+    """Design dict of one screened toss (exact recomputation with the scalar functions)."""
+    jac, p = planar_jacobian(ctx['arm'], q, ctx['plane'])
+    s0, z0 = ctx['plane'].sz(p)
+    v_vec = v * np.array([math.cos(alpha), math.sin(alpha)])
+    if name == 'all three':
+        # minmax with EQUAL weights = the smallest peak |qd|: for the toss the binding limit is throw_node's one
+        # arm.max_joint_velocity for every joint, not the hardware limits (those are checked via 'usage')
+        qd6 = np.zeros(6)
+        qd6[PLANAR] = solve_joint_velocities(jac, v_vec, np.ones(3), 'minmax')
+    d = {'release': np.array(q, dtype=float), 's0': s0, 'z0': z0, 'alpha': alpha, 'speed': v, 'v_vec': v_vec,
+         'qd': np.array(qd6, dtype=float), 'vt_ratio': tuple(ctx['vt_ratio']), 'toss_joints': name,
+         'problem': None}
+    d['usage'] = float(np.max(np.abs(d['qd'][PLANAR]) / np.array(ctx['limits']['joint_velocity'])[PLANAR]))
+    axis = ctx['arm'].frames(q)[1][:3, 2]
+    d['exit_angle'] = math.degrees(math.acos(np.clip((v_vec[0] * (axis @ ctx['plane'].u) + v_vec[1] * axis[2])
+                                                     / v, -1.0, 1.0)))
+    d['problem'] = pose_problem(ctx, d['release'])
+    return d
+
+
+def _with_transfers(ctx, d, rejected):
+    """add_transfers once per design (cached in the design); False + counted reason if a transfer is refused."""
+    if 'legs' not in d and not d['problem']:
+        add_transfers(ctx, d)
+        if d['problem']:
+            key = d['problem'].split(' (')[0]
+            rejected[key] = rejected.get(key, 0) + 1
+    return not d['problem']
+
+
+def search_toss(ctx, cfg):
+    """Returns (designs, node limit, per-set summary, rejected reasons, best complete design per joint set).
+    Limit = toss.max_joint_velocity if a complete toss (transfers included) fits in it, else the lowest limit a
+    complete toss needs (rounded up to 0.1 rad/s). Within the limit: fewest joints first ("shoulder_lift only if
+    needed"), then the smallest landing spread. Transfers are checked lazily (they cost the most)."""
+    cands = toss_screen(ctx, toss_grid(ctx))
+    rejected, summary, per_set, done = {}, {}, {}, []
+    for name in ctx['toss']['joint_sets']:
+        designs = []
+        for q, alpha, v, qd6, _ in cands.get(name, []):
+            d = toss_design(ctx, q, alpha, v, qd6, name)
+            if not d['problem']:
+                complete_design(ctx, d, transfers=False)
+            if d['problem']:
+                key = d['problem'].split(' (')[0]
+                rejected[key] = rejected.get(key, 0) + 1
+                continue
+            d['peak'] = float(np.max(np.abs(d['qd'])))
+            d['score'] = objective(ctx, d)
+            designs.append(d)
+        best = next((d for d in sorted(designs, key=lambda x: x['score'])
+                     if _with_transfers(ctx, d, rejected)), None)
+        low = next((d for d in sorted(designs, key=lambda x: x['peak'])
+                    if _with_transfers(ctx, d, rejected)), None)
+        per_set[name] = best
+        summary[name] = (f'{sum(1 for d in designs if not d["problem"])} feasible' + (
+            f", lowest peak {low['peak']:.2f} rad/s, best spread {best['score'] * 100:.1f} cm "
+            f"(+-{ctx['sens']['jitter_ms']} ms)" if best else '') + ' (complete: swing + transfers)')
+        done += [d for d in designs if not d['problem']]
+    if not done:
+        return [], None, summary, rejected, per_set
+    limit = float(ctx['toss']['max_joint_velocity'])
+    by_peak = sorted(done, key=lambda x: x['peak'])
+    if not any(d['peak'] <= limit + 1e-9 and _with_transfers(ctx, d, rejected) for d in by_peak):
+        low = next((d for d in by_peak if _with_transfers(ctx, d, rejected)), None)
+        if low is None:
+            return [], None, summary, rejected, per_set
+        limit = math.ceil(low['peak'] * 10 - 1e-9) / 10                       # the lowest limit a toss needs
+    order = list(TOSS_SETS)
+    pool = sorted((x for x in done if x['peak'] <= limit + 1e-9 and not x['problem']),
+                  key=lambda x: (order.index(x['toss_joints']), x['score']))
+    distinct = []
+    for d in pool:
+        if (all(np.max(np.abs(d['release'] - o['release'])) >= 0.1 for o in distinct)
+                and _with_transfers(ctx, d, rejected)):
+            distinct.append(d)
+        if len(distinct) >= cfg['search']['top']:
+            break
+    return distinct, limit, summary, rejected, per_set
+
+
+def compare_toss(cfg, config_dir, flights=(0.3, 0.5, 0.7)):
+    """Flip swing (cfg as it is, style swing) vs reach and toss at several min flight distances: one table."""
+    rows = []
+    c = copy.deepcopy(cfg)
+    c['style'] = 'swing'
+    ctx = make_context(c, config_dir)
+    designs, _, _ = search(ctx, c)
+    if designs:
+        rows.append(('flip swing', ctx, designs[0], ctx['limits']['node_max_joint_velocity']))
+    for flight in flights:
+        c = copy.deepcopy(cfg)
+        c['style'] = 'toss'
+        c['toss']['min_flight_distance'] = flight
+        ctx = make_context(c, config_dir)
+        designs, limit, summary, _, per_set = search_toss(ctx, c)
+        print(f'toss, min flight {flight} m: ' + '; '.join(f'{k}: {v}' for k, v in summary.items()), flush=True)
+        if designs:
+            ctx['limits']['node_max_joint_velocity'] = limit
+            rows.append((f'toss {flight} m', ctx, designs[0], limit))
+        else:
+            rows.append((f'toss {flight} m', ctx, None, None))
+        two = per_set.get('elbow+wrist_1')           # the best toss with at most 2 joints, whatever it needs
+        if two is not None and (not designs or designs[0]['toss_joints'] != 'elbow+wrist_1'):
+            c2 = make_context(c, config_dir)
+            lim2 = math.ceil(two['peak'] * 10 - 1e-9) / 10
+            c2['limits']['node_max_joint_velocity'] = lim2
+            rows.append((f'2-joint {flight} m', c2, two, lim2))
+    table = []
+    for name, ctx, d, limit in rows:
+        if d is None:
+            table.append((name, None))
+            continue
+        d['sens'] = sens = sensitivity(ctx, d)
+        m = cycle_metrics(ctx, d)
+        table.append((name, {
+            'joints': d.get('toss_joints', 'lift+elbow+wrist_1'),
+            'release': fmt_pose(d['release']), 'from_base': math.hypot(d['s0'], ctx['plane'].e),
+            'flight': ctx['s_target'] - d['s0'], 'speed': d['speed'], 'angle': math.degrees(d['alpha']),
+            'qd': ' / '.join(f"{d['qd'][k]:+.2f}" for k in PLANAR), 'peak': float(np.max(np.abs(d['qd']))),
+            'limit': limit, 'spread10': sens['spread'][10], 'spread50': sens['spread'][50],
+            'speed5': sens['speed_spread'], 'cycle': m['cycle'], 'high': m['high'][1]['high'],
+            'high_where': f"{LABEL[m['high'][1]['high_part']]}, {m['high'][0]}", 'low': m['low'][1]['low'],
+            'flip': 'yes' if d.get('flip') is not None else 'no', 'T': d['T'],
+            'exit': d.get('exit_angle')}))
+    print('\nFlip swing vs reach and toss (1.5 m target):')
+    fmt = [('joints moving', 'joints', '{}'), ('release pose', 'release', '{}'),
+           ('ball from base axis [m]', 'from_base', '{:.2f}'), ('flight [m]', 'flight', '{:.2f}'),
+           ('ball speed [m/s]', 'speed', '{:.2f}'), ('release angle [deg]', 'angle', '{:+.0f}'),
+           ('lift / elbow / wrist_1 [rad/s]', 'qd', '{}'), ('peak joint speed [rad/s]', 'peak', '{:.2f}'),
+           ('arm.max_joint_velocity needed', 'limit', '{}'), ('swing windup->release [s]', 'T', '{:.2f}'),
+           ('spread +-10 ms [cm]', 'spread10', '{:.1%}'), ('spread +-50 ms [cm]', 'spread50', '{:.1%}'),
+           ('spread +-5 % speed [cm]', 'speed5', '{:.1%}'), ('cycle time [s]', 'cycle', '{:.1f}'),
+           ('highest point [m]', 'high', '{:.3f}'), ('  where', 'high_where', '{}'),
+           ('lowest forearm/wrist [m]', 'low', '{:+.3f}'), ('elbow flip needed', 'flip', '{}'),
+           ('exit angle to gripper axis [deg]', 'exit', '{:.0f}')]
+    for label, key, f in fmt:
+        cells = []
+        for _, r in table:
+            if r is None:
+                cells.append('no feasible toss')
+            elif r[key] is None:
+                cells.append('-')
+            else:
+                val = r[key] * 100 if f == '{:.1%}' else r[key]
+                cells.append(('{:.1f}' if f == '{:.1%}' else f).format(val))
+        print(f'  {label:34s} ' + ' | '.join(cells))
+    print('  columns: ' + ' | '.join(name for name, _ in table))
+    return table
+
+
 def fmt_pose(q):
     return '[' + ', '.join(f'{x:.4f}' for x in q) + ']'
 
@@ -1280,6 +1697,10 @@ def write_params(ctx, d, path, slow=False):
         limit = ref_limit
     else:
         header += [
+            *([f"# REACH AND TOSS with {d['toss_joints']} (trigger joint "
+               f"{JOINTS[trigger_index(d['windup'], d['release'])].replace('_joint', '')}), min flight "
+               f"{ctx['min_flight']} m, |elbow| >= {ctx['min_elbow']} rad on the whole swing, no elbow flip."]
+              if d.get('toss_joints') else []),
             f"# FAST throw: target {ctx['distance']:.2f} m / height {ctx['height']:.2f} m, release "
             f"{math.degrees(d['alpha']):.1f} deg at {d['speed']:.2f} m/s, elbow branch {ctx['branch']}.",
             f"# arm.max_joint_velocity {lim['node_max_joint_velocity']} (swing peak "
@@ -1328,6 +1749,17 @@ def report(ctx, d):
     print('  joint speeds    ' + ', '.join(
         f"{JOINTS[k].replace('_joint', '')} {d['qd'][k]:+.3f} rad/s "
         f"({abs(d['qd'][k]) / lim['joint_velocity'][k]:.0%} of limit)" for k in PLANAR))
+    trig = JOINTS[trigger_index(d['windup'], d['release'])].replace('_joint', '')
+    if d.get('toss_joints'):
+        elbows = [d[k][ELBOW] for k in ('windup', 'release', 'follow')]
+        print(f"  TOSS with       {d['toss_joints']} (pan / wrist_2 / wrist_3 fixed"
+              + ('' if d['qd'][LIFT] else ', shoulder_lift fixed') + f"), release trigger joint {trig}; ball "
+              f"{math.hypot(s0, ctx['plane'].e):.2f} m from the base axis at release, flight "
+              f"{ctx['s_target'] - s0:.2f} m; "
+              f"exit angle {d['exit_angle']:.0f} deg from the gripper axis (< 90: not into the palm); elbow "
+              f"{min(elbows):+.2f}..{max(elbows):+.2f} rad over the swing (|elbow| >= {ctx['min_elbow']})")
+    else:
+        print(f"  release trigger joint {trig}")
     print(f"Swing             windup -> release {d['T']:.2f} s, release -> follow {d['Tf']:.2f} s "
           f"(vt_ratio {d['vt_ratio'][0]}/{d['vt_ratio'][1]}), peak joint acceleration {d['accel']:.2f} rad/s^2")
     print(f"  windup          {fmt_pose(d['windup'])}")
@@ -1527,6 +1959,23 @@ def make_context(cfg, config_dir):
     }
     if not all(1.5 <= k <= 3.0 for k in ctx['vt_ratio']):
         raise SystemExit('swing.vt_ratio must lie in [1.5, 3] (throw_node overshoot / peak-speed rule)')
+    ctx['style'] = cfg.get('style', 'swing')
+    if ctx['style'] not in ('swing', 'toss'):
+        raise SystemExit(f"style must be swing or toss (is {ctx['style']})")
+    if ctx['style'] == 'toss':
+        t = dict(cfg['toss'])
+        t['joint_sets'] = list(t.get('joint_sets', list(TOSS_SETS)))
+        unknown = set(t['joint_sets']) - set(TOSS_SETS)
+        if unknown:
+            raise SystemExit(f'toss.joint_sets: unknown {sorted(unknown)} (known: {list(TOSS_SETS)})')
+        t['min_elbow'] = float(t.get('min_elbow', 0.2))
+        t['per_angle'] = int(t.get('per_angle', 6))
+        ctx['toss'] = t
+        ctx['branch'] = t.get('elbow_branch', 'positive')
+        ctx['min_flight'] = float(t.get('min_flight_distance', 0.5))
+        ctx['max_flight'] = ctx['min_flight'] + float(t.get('max_extra_flight', 0.2))
+        ctx['min_elbow'] = t['min_elbow']
+        ctx['swing_clearance'] = float(t.get('min_clearance', 0.10))
     pick_cfg = cfg.get('pick', {})
     ctx['stand'], ctx['stand_half_width'] = None, float(pick_cfg.get('stand_half_width', 0.05))
     ctx['min_elbow_bend'] = float(pick_cfg.get('min_elbow_bend', 1.0))
@@ -1571,11 +2020,14 @@ def load_config(args):
         cfg = yaml.safe_load(f)
     simple = {('target', 'distance'): args.distance, ('target', 'height'): args.height,
               ('release', 'angle_deg'): args.angle, ('release', 'pose'): args.release_pose,
-              ('release', 'min_flight_distance'): args.min_flight, ('search', 'velocity_mode'): args.mode,
+              ('toss' if args.style == 'toss' else 'release', 'min_flight_distance'): args.min_flight,
+              ('search', 'velocity_mode'): args.mode,
               ('search', 'elbow_branch'): args.branch, ('search', 'objective'): args.objective}
     for (section, key), value in simple.items():
         if value is not None:
             cfg.setdefault(section, {})[key] = value
+    if args.style in ('swing', 'toss'):
+        cfg['style'] = args.style
     if args.pick_strategy in ('stand', 'flip'):
         cfg.setdefault('pick', {})['strategy'] = args.pick_strategy
     if args.flip_pan_range is not None:
@@ -1629,6 +2081,9 @@ def main(argv=None):
                     help='elbow-down pick on a stand, or elbow-up pick + low flip pose; compare = both (section 10)')
     ap.add_argument('--flip-pan-range', type=float, nargs=2, metavar=('MIN', 'MAX'),
                     help='shoulder_pan range (rad) where the stretched arm may point during the flip (free space)')
+    ap.add_argument('--style', choices=['swing', 'toss', 'compare'], default='swing',
+                    help='big swing (default), reach and toss (section 11), or compare = flip swing vs toss at '
+                         'min flight 0.3 / 0.5 / 0.7 m')
     ap.add_argument('--mode', choices=['minmax', 'lift_elbow', 'pinv'], help='joint velocity choice')
     ap.add_argument('--vt-ratio', type=float, nargs=2, metavar=('SWING', 'FOLLOW'),
                     help='v*T/distance of the swing and follow splines, each in [1.5, 3] (default 2 2)')
@@ -1652,6 +2107,9 @@ def main(argv=None):
     if args.evaluate:
         evaluate_params(ctx, args.evaluate, args.speed_scaling)
         return 0
+    if args.style == 'compare':
+        rows = compare_toss(cfg, os.path.dirname(os.path.abspath(args.config)))
+        return 0 if rows else 1
     if args.pick_strategy == 'compare':
         if not args.no_plot:
             os.makedirs(args.docs, exist_ok=True)
@@ -1670,7 +2128,30 @@ def main(argv=None):
           + (f" (jitter +-{ctx['sens']['jitter_ms']} ms)" if ctx['objective'] == 'spread' else '') + '\n')
 
     rows = None
-    if cfg['release'].get('pose') is not None:
+    if ctx['style'] == 'toss':
+        print(f"Reach and toss: joint sets {ctx['toss']['joint_sets']}, flight {ctx['min_flight']}.."
+              f"{ctx['max_flight']:.2f} m, "
+              f"|elbow| >= {ctx['min_elbow']}, clearance {ctx['swing_clearance']} m, node limit target "
+              f"{ctx['toss']['max_joint_velocity']} rad/s")
+        designs, limit, summary, rejected, _ = search_toss(ctx, cfg)
+        for name, text in summary.items():
+            print(f'  {name:14s} {text}')
+        if not designs:
+            print('NO FEASIBLE TOSS. Most common reasons:')
+            for why, n in sorted(rejected.items(), key=lambda x: -x[1])[:6]:
+                print(f'  {n:6d}  {why}')
+            return 1
+        ctx['limits']['node_max_joint_velocity'] = limit
+        fits = 'fits' if limit <= ctx['toss']['max_joint_velocity'] else 'NEEDS MORE than'
+        print(f"Node limit: {limit} rad/s ({fits} toss.max_joint_velocity {ctx['toss']['max_joint_velocity']})")
+        print('Best tosses within that limit (fewest joints first, then spread):')
+        for i, o in enumerate(designs):
+            print(f"  {i + 1}. {o['toss_joints']:13s} release {fmt_pose(o['release'])}: {o['speed']:.2f} m/s at "
+                  f"{math.degrees(o['alpha']):+.0f} deg, peak {o['peak']:.2f} rad/s, spread +-50 ms "
+                  f"{o['score'] * 100:.1f} cm")
+        print()
+        d = designs[0]
+    elif cfg['release'].get('pose') is not None:
         d = evaluate_release(ctx, np.array(cfg['release']['pose'], dtype=float))
         if not d['problem']:
             complete_design(ctx, d)
@@ -1718,8 +2199,10 @@ def main(argv=None):
         write_params(ctx, d, args.out_yaml_slow, slow=True)
     if not args.no_plot:
         os.makedirs(args.docs, exist_ok=True)
-        tag = f"{ctx['branch']}_{math.degrees(d['alpha']):.0f}deg"
-        title = (f"Target {ctx['distance']} m / {ctx['height']} m, elbow {ctx['branch']}, release "
+        tag = (f"toss_{ctx['min_flight']:.1f}m" if ctx['style'] == 'toss'
+               else f"{ctx['branch']}_{math.degrees(d['alpha']):.0f}deg")
+        title = (('Reach and toss (' + d['toss_joints'] + '), ' if d.get('toss_joints') else '')
+                 + f"Target {ctx['distance']} m / {ctx['height']} m, elbow {ctx['branch']}, release "
                  f"{math.degrees(d['alpha']):.1f} deg at {d['speed']:.2f} m/s\nswing {d['T']:.2f} s, "
                  f"follow {d['Tf']:.2f} s, vt_ratio {d['vt_ratio'][0]}/{d['vt_ratio'][1]}")
         plot_design(ctx, d, os.path.join(args.docs, f'throw_design_{tag}.png'), title)
