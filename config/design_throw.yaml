@@ -1,0 +1,51 @@
+# Inputs for tools/design_throw.py (offline throw design: plain Python, no ROS needed).
+# Command-line options override these values (python3 tools/design_throw.py --help).
+# Units: m, rad, rad/s, rad/s^2, s; angles of the release direction in degrees.
+
+target:
+  distance: 1.5          # m, horizontal distance from the robot BASE AXIS to the target centre
+  height: 0.0            # m, target height in the robot base frame (0 = base mounting plane = table top here)
+
+release:
+  angle_deg: 30.0        # direction of the ball at release, degrees above horizontal
+  # The ball must fly at least this far horizontally. Without it the "best" design (lowest joint speeds) just
+  # stretches the arm out and drops the ball right in front of the target (1.5 m is almost within reach).
+  min_flight_distance: 1.0   # m
+  # pose: [4.45, -1.60, 0.80, -2.39, 4.71, 3.0892328]   # fixed release pose; leave out to SEARCH over
+  #                                                      # shoulder_lift/elbow (pan + wrists stay as in pick)
+
+# throw_node params file the design starts from (relative to this file): its pick pose fixes shoulder_pan,
+# wrist_1, wrist_2, wrist_3 (and "forward" = the side the pick position is on); other timings are copied.
+reference_params: throw_lab.yaml
+
+tool:
+  tcp_offset: 0.157      # m along tool0 z: Hand-E fingertips (ball centre ~1-2 cm closer; put that here)
+  # kinematics_file: ~/ur10e_calibration.yaml   # this robot's ur_calibration output instead of nominal DH
+
+gripper_latency: 0.25    # s, planned gripper.latency (measured ~0.25 s): needs swing time > 2 * latency
+
+search:
+  shoulder_lift: [-3.14, 0.0, 0.05]    # min, max, step (rad): upper arm above horizontal
+  # Elbow sign = arm configuration. Our pick has elbow > 0 ("elbow up"). Found 2026-12-17 (30 deg, 1.5 m target):
+  # with elbow > 0 only short throws work (min_flight_distance 0.6 m: yes, 1.0 m: no feasible design); a 1 m+
+  # flight needs elbow < 0, i.e. a ~276 deg elbow flip through the stretched arm between pick and windup.
+  # [0.0, 3.14, 0.05] keeps the pick configuration.
+  elbow: [-3.14, 3.14, 0.05]
+  # how to share the tool velocity among shoulder_lift / elbow / wrist_1 (2 equations, 3 unknowns):
+  #   minmax     = lowest worst-case use of the joint speed limits (default)
+  #   lift_elbow = wrist_1 stays still (like the current throw_lab.yaml)
+  #   pinv       = smallest sum of squared joint speeds
+  velocity_mode: minmax
+  top: 5                 # how many alternative designs to list
+
+limits:
+  # UR10e hardware joint speed limits (ur_description joint_limits.yaml): 120 deg/s base+shoulder, 180 deg/s others
+  joint_velocity: [2.094, 2.094, 3.142, 3.142, 3.142, 3.142]
+  joint_acceleration: 5.0   # rad/s^2 for the swing splines. NOT a UR spec: our conservative choice
+  tool_speed: 3.0           # m/s at the ball point (safety choice, agree it with the lab supervisor)
+  min_height: 0.10          # m: elbow, wrists, tool0 and ball point stay this high above the base plane
+  max_behind: 0.40          # m: no arm point further than this behind the base axis (cell boundary)
+  min_self_distance: 0.15   # m (in the throwing plane): wrists/tool keep this far from the upper arm
+  swing_time: [0.5, 2.0]    # s, windup -> release; the LONGEST feasible time is chosen (lowest acceleration)
+  follow_time: [0.3, 1.0]   # s, release -> follow
+  time_step: 0.05

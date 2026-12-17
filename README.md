@@ -18,6 +18,8 @@ The drivers are existing packages (UR driver, Hand-E driver). This package only 
 | `config/sim_start_lab.yaml`, `urdf/ur_sim_lab_start.urdf.xacro` | Start the simulated arm where the lab robot stands (`start_at_lab_pose:=true`) |
 | `team.repos` | Third-party source packages, imported with `vcs import` |
 | `test/test_throw_logic.py` | Offline tests: grasp check, swing spline maths, release predictor |
+| `tools/design_throw.py` + `config/design_throw.yaml` | Offline throw designer (no ROS): target → release pose, speed, joint velocities, windup/follow, YAML block, plot |
+| `test/test_design_throw.py` | Tests of the designer: kinematics, Jacobian, ballistics, velocity choice, spline rule, search |
 | `tools/measure_gripper_latency.py` | Measures the gripper delay from command to finger motion (simulation and real gripper) |
 
 ## Build
@@ -150,6 +152,49 @@ Check these on the teach pendant before you start the drivers:
 4. **Keep everyone out of reach.** Keep the e-stop in hand and nobody inside the robot's reach. Also keep the throwing direction clear. Ctrl+C is a convenience, the e-stop is the real safety.
 5. **Raise speeds in small steps.** Change only `swing.release_velocity` and `timing.*`, never `arm.max_joint_velocity` first. Never use `throw_sim.yaml` on the real robot: its swing (2.5 rad/s) is faster than the UR10e shoulder can go (2.09 rad/s).
 6. **Keep `gripper.latency: 0.0`** until it has been measured.
+
+## Designing a throw (offline)
+`tools/design_throw.py` computes a swing for a target, using plain Python (numpy, PyYAML, matplotlib for the plot). It needs no ROS and moves nothing. Its inputs are in `config/design_throw.yaml`; command-line options override them:
+```bash
+cd ~/ros2_ws/src/throw_robot
+python3 tools/design_throw.py                                  # target 1.5 m, 30 deg: search the release pose
+python3 tools/design_throw.py --distance 1.8 --angle 35 --out-yaml /tmp/throw_designed.yaml
+python3 tools/design_throw.py --release-pose 4.45 -1.6 0.8 -2.39 4.71 3.0892   # check one release pose
+python3 tools/design_throw.py --evaluate config/throw_lab.yaml # where does an existing config throw?
+python3 tools/design_throw.py --kinematics ~/ur10e_calibration.yaml            # this robot's calibration
+```
+What it does (the math is explained in the comments, for the report):
+1. **Forward kinematics** from the UR10e DH parameters, or from a `ur_calibration` file (both are checked against each other in the tests). The ball point is `tool.tcp_offset` (0.157 m, the Hand-E fingertips) along tool0.
+2. **Throwing plane.** shoulder_lift, elbow and wrist_1 have parallel axes. With shoulder_pan and wrist_2/wrist_3 fixed (taken from the pick pose), the swing and the ball's flight stay in one vertical plane. That plane is offset ~0.17 m sideways from the base axis.
+3. **Ballistics without drag:** the release speed that hits the target, coming down onto it.
+4. **Planar Jacobian** (2 equations, 3 joints). `velocity_mode` chooses the joint velocities:
+   - `minmax`: lowest worst-case use of the joint speed limits;
+   - `lift_elbow`: wrist_1 stays still;
+   - `pinv`: minimum norm.
+5. **Swing timing that throw_node accepts.**
+   - Windup and follow use constant acceleration (`windup = release − v·T/2`, `follow = release + v·T_f/2`). This is the middle of throw_node's rule `1.5·D ≤ v·T ≤ 3·D`, and the speed peaks exactly at the release.
+   - The swing and follow times are the longest ones that keep the limits: joint speeds and accelerations, tool speed, min height, max distance behind the base, distance to the upper arm, and gripper latency < T/2.
+   - The transfer moves pick → windup and follow → pick are checked too, and get long enough times.
+6. **Sensitivity:** how far the ball misses if the gripper opens ±10/±50 ms early or late, or if the speed slider is at 90/50 %.
+7. **Output:**
+   - a block to paste into `throw_lab.yaml`;
+   - optionally a complete params file (`--out-yaml`);
+   - a plot of the arm, the ball point path and the ball path (`design_throw.png`).
+
+**Results so far (nominal kinematics, 1.5 m target at table height, 30°):**
+
+| Design | Release | Speed | Peak use of joint limits | Note |
+|---|---|---|---|---|
+| Best overall | lift −0.29, elbow −2.19 | 2.86 m/s, ball flies 1.5 m | 58 % | the elbow flips (≈276°) between pick and windup |
+| Elbow stays up (like pick) | — | — | — | needs < 1 m of flight: 0.6 m is feasible, 1.0 m is not |
+| Current `throw_lab.yaml` | lift −1.60, elbow +0.80 | 0.49 m/s, nearly horizontal | — | lands 0.90 m from the base axis (`--evaluate`) |
+
+- **Simulation run:** the best design runs in the simulation. throw_node measured 1.192 rad/s at the release, against 1.199 planned.
+- **Speed limit:** it needs `arm.max_joint_velocity` ≥ 1.9. Raising that limit is the lab supervisor's decision.
+- **Timing sensitivity:** opening 50 ms early or late misses by −43 / +4 cm.
+- **Slider:** the throw only works at a 100 % speed slider. At 90 % it lands about 19 cm short.
+
+The model ignores air drag and assumes the robot follows the trajectory exactly. The only obstacles it knows are the base plane, a wall behind the robot and the upper arm, not the real cell. A design still goes through `check_throw`, then the simulation, then a slow real run.
 
 ## Release timing
 `release.trigger` in the YAML files chooses how the node decides when to open the gripper:

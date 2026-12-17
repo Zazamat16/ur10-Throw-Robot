@@ -37,6 +37,9 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
                                   passed to ur_control as description_file (generated URDF diffed: only
                                   the 6 initial_value lines differ)
     tools/measure_gripper_latency.py <- open/close N times, prints command -> motion delay (sim + real)
+    tools/design_throw.py      <- OFFLINE throw designer (numpy/PyYAML/matplotlib, no ROS): target -> release pose,
+                                  speed, joint velocities, windup/follow/times, YAML block, plot; inputs
+                                  config/design_throw.yaml; tests test/test_design_throw.py (math in comments)
   robotiq_hande_driver/        <- third-party, don't edit
   robotiq_hande_description/   <- third-party, don't edit
   test_pkg/                    <- old learning package
@@ -119,6 +122,34 @@ Useful: `ros2 control list_controllers` (arm), `ros2 control list_controllers -c
 Gripper delay: `python3 ~/ros2_ws/src/throw_robot/tools/measure_gripper_latency.py -n 20` (sim running; arm doesn't move).
 On the NUC add `--action <gripper action> --joint-states <topic>` (default `/gripper/...` names are the sim ones).
 
+## Throw design tool (tools/design_throw.py, 2026-12-17)
+`python3 tools/design_throw.py [--distance --height --angle --release-pose 6x --mode --kinematics FILE
+--out-yaml F --evaluate PARAMS --no-plot]` (from src/throw_robot). Model: UR10e DH (or calibration file, URDF-style
+chain; equal to 1e-9 m), ball point tcp_offset 0.157 along tool0; throwing plane = plane of the parallel
+lift/elbow/wrist_1 axes (pan/wrist_2/wrist_3 from pick), offset e = 0.173 m from the base axis, target at
+s = sqrt(D^2 - e^2); ballistics without drag, ball must come DOWN onto the target; planar 2x3 Jacobian,
+velocity_mode minmax (min max|qd|/limit along the null-space line, exact via breakpoints) | lift_elbow | pinv;
+windup/follow with CONSTANT acceleration (vT = 2D, middle of throw_node's 1.5D..3D rule, c3 = 0 -> straight line
+in joint space), longest T within limits; transfer moves checked too + to_windup/to_pick from the reference
+arm.max_joint_velocity; sensitivity to opening +-10/50 ms and slider 90/50 %.
+Constraints that matter: release.min_flight_distance (default 1.0 m; without it the optimum just reaches out and
+drops the ball in front of the target: 1.5 m is nearly within reach), limits.min_height 0.10, max_behind 0.40,
+min_self_distance 0.15, joint_acceleration 5 rad/s^2 (OUR choice, not a UR spec), tool_speed 3 m/s.
+RESULTS (nominal, 1.5 m target at table height, 30 deg):
+- Best: release lift -0.29 elbow -2.19 (elbow FLIPPED vs pick +2.13 -> ~276 deg elbow turn on the transfer,
+  through the stretched arm; check_throw warns "one turn off?" - here it is real), 2.86 m/s, 58 % of joint limits,
+  swing 0.55 s, follow 0.70 s, to_windup 7.5 s, needs arm.max_joint_velocity >= 1.9 (supervisor decision).
+  Validated: check_throw "Config OK" (with -p arm.max_joint_velocity:=1.9; refused at 1.0), full throw_node cycle
+  in the mock (domain 77) exit 0, measured release 1.192 rad/s vs 1.199 planned, release error +0.68 ms.
+- Elbow kept up (search.elbow [0, 3.14]): min_flight 0.6 m feasible (1.3-1.9 m/s, 65-90 %), 0.8 m only at 45 deg,
+  1.0 m impossible (forward-UP from above the shoulder needs the small joints at ~150 % of their limits).
+- Sensitivity (best design): opening -50/+50 ms -> -43/+4 cm; slider 90 % -> -19 cm, 50 % -> -87 cm.
+  -> throws only at 100 % slider; gripper spread +-47 ms (10 Hz) is the dominant error.
+- Current throw_lab.yaml (--evaluate): 0.49 m/s at +2 deg from 1.34 m, lands 0.92 m from the base axis
+  (matches the hand calculation of 2026-12-16); at 33 % slider 0.75 m.
+Open decision (with the supervisor): elbow flip (or teach an elbow-down pick) for 1.5 m throws vs short
+elbow-up throws; raising arm.max_joint_velocity for the swing.
+
 ## Git / GitHub
 - Repo: `github.com/Zazamat16/ur10-Throw-Robot` (public), root = `~/ros2_ws/src/throw_robot`, branch `main`.
 - Laptop pushes over SSH (`git@github.com:Zazamat16/ur10-Throw-Robot.git`, key `~/.ssh/id_ed25519`).
@@ -138,7 +169,8 @@ On the NUC add `--action <gripper action> --joint-states <topic>` (default `/gri
   decision 2026-12-16: private lab network address, low risk); everywhere else the lab LAN addresses stay out of
   the repo (gate exceptions = those two files).
 - Git identity (global): Azamat Katymgali <GitHub noreply address>, never the private email.
-- Tests: `python3 -m pytest src/throw_robot/test/test_throw_logic.py` (from ~/ros2_ws, sourced).
+- Tests: `python3 -m pytest src/throw_robot/test/` (from ~/ros2_ws, sourced): test_throw_logic.py (17) +
+  test_design_throw.py (11, ~25 s: coarse searches).
   `test_flake8`/`test_pep257` (ament style) fail on existing code (docstring/import style only) -> TODO cleanup.
 
 ## Lab NUC setup (exact commands)
@@ -372,6 +404,9 @@ Before the first motion (when allowed):
 - [ ] First throw WITH a ball (supervised); then raise the slider in small steps
 - [x] Re-run the full throw_node cycle in the mock after the ThrowConfig refactor (2026-12-16, domain 77)
 - [ ] Show the lab motion to the lab supervisor in RViz (sim.launch.py start_at_lab_pose:=true)
+- [x] tools/design_throw.py: offline throw designer + tests (2026-12-17); best 1.5 m design runs in the mock
+- [ ] Decide with the supervisor: elbow flip vs elbow-up short throws; max_joint_velocity for the swing;
+      then: design -> check_throw -> sim -> real at low speed (but throws only work at 100 % slider!)
 - [x] Release precision on the arm side: /joint_states trigger with prediction (~1-3 ms instead of ~50 ms)
 - [x] Gripper rate configurable in sim (`gripper_frequency_hz`) + `tools/measure_gripper_latency.py`
 - [ ] Real gripper: ask lab supervisor which update_rate/frequency_hz the Hand-E Modbus link (115200 baud via
