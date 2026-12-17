@@ -26,21 +26,54 @@ gripper_latency: 0.25    # s, planned gripper.latency (measured ~0.25 s): needs 
 
 search:
   shoulder_lift: [-3.14, 0.0, 0.05]    # min, max, step (rad): upper arm above horizontal
-  # Elbow sign = arm configuration. Our pick has elbow > 0 ("elbow up"). Found 2026-12-17 (30 deg, 1.5 m target):
-  # with elbow > 0 only short throws work (min_flight_distance 0.6 m: yes, 1.0 m: no feasible design); a 1 m+
-  # flight needs elbow < 0, i.e. a ~276 deg elbow flip through the stretched arm between pick and windup.
-  # [0.0, 3.14, 0.05] keeps the pick configuration.
-  elbow: [-3.14, 3.14, 0.05]
+  elbow: [-3.14, 3.14, 0.05]          # cut down to the elbow_branch below
+  # Elbow branch = arm configuration, the SAME for pick and throw (no elbow flip through the stretched arm).
+  #   positive: elbow > 0, like the current pick (elbow +2.13). Only short throws (2026-12-17: min flight 0.6 m ok,
+  #             1.0 m impossible).
+  #   negative: elbow < 0. Needed for 1 m+ flights; the tool computes the pick pose to TEACH in this branch (same
+  #             ball point and gripper orientation as the reference pick, or raised on a stand if the elbow
+  #             would hit the table) and prints it.
+  #   any:      both signs, pick unchanged (allows the ~276 deg elbow flip of the first design: not recommended).
+  elbow_branch: negative
+  # Ranking of the feasible designs:
+  #   spread = smallest landing spread for the gripper jitter (sensitivity.jitter_ms)   (default)
+  #   usage  = lowest use of the joint speed limits
+  objective: spread
   # how to share the tool velocity among shoulder_lift / elbow / wrist_1 (2 equations, 3 unknowns):
   #   minmax     = lowest worst-case use of the joint speed limits (default)
   #   lift_elbow = wrist_1 stays still (like the current throw_lab.yaml)
   #   pinv       = smallest sum of squared joint speeds
   velocity_mode: minmax
   top: 5                 # how many alternative designs to list
+  max_complete: 400      # only the 400 release poses with the lowest joint-speed use get windup/follow + ranking
+
+pick:
+  # If the reference pick is in the other elbow branch: ball raised by this much (min, max, step in m) until the
+  # elbow stays above limits.min_height (a ball stand / higher pick table). 0 = same ball position.
+  raise: [0.0, 0.6, 0.02]
+
+swing:
+  # v*T / distance of the windup->release and release->follow splines, each in [1.5, 3] (throw_node rule):
+  #   2.0 = constant acceleration (straight speed ramp), 1.5 = no acceleration AT the release (speed peak there:
+  #   smaller landing error when the gripper opens early). See section 6/7 of the tool.
+  vt_ratio: [2.0, 2.0]
+
+sensitivity:
+  timing_ms: [10, 25, 50]   # gripper opens this much early / late (+-)
+  speed_error: 0.05         # +-5 % release speed
+  # jitter window used for the ranking: half a gripper control cycle (10 Hz -> 50 ms, 50 Hz -> 10 ms; real gripper
+  # at 10 Hz measured 207-323 ms = mean 250 +- ~58 ms)
+  jitter_ms: 50
+
+sweep:
+  angle_deg: [20.0, 55.0, 5.0]   # --sweep: release angles searched (min, max, step)
 
 limits:
   # UR10e hardware joint speed limits (ur_description joint_limits.yaml): 120 deg/s base+shoulder, 180 deg/s others
   joint_velocity: [2.094, 2.094, 3.142, 3.142, 3.142, 3.142]
+  # throw_node's arm.max_joint_velocity for the FAST config (config/throw_lab_fast.yaml). throw_lab.yaml keeps 1.0.
+  # No swing joint may be planned faster than this.
+  node_max_joint_velocity: 1.9
   joint_acceleration: 5.0   # rad/s^2 for the swing splines. NOT a UR spec: our conservative choice
   tool_speed: 3.0           # m/s at the ball point (safety choice, agree it with the lab supervisor)
   min_height: 0.10          # m: elbow, wrists, tool0 and ball point stay this high above the base plane

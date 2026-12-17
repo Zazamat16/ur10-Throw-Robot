@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Offline throw designer for the UR10e + Robotiq Hand-E. Plain Python (numpy, PyYAML; matplotlib only for the
-plot), no ROS needed to run it.
+plots), no ROS needed to run it.
 
 Given a target (horizontal distance from the robot base axis + height) and a release angle it computes
   1. where the ball leaves the gripper            (forward kinematics, release pose given or searched)
   2. the release speed that hits the target        (projectile motion, no air drag)
   3. the joint velocities giving that tool velocity (planar Jacobian of shoulder_lift / elbow / wrist_1)
   4. windup / follow poses and swing / follow times that satisfy throw_node's spline rule and the limits
-  5. how far the ball misses when the gripper opens early/late or the speed slider is below 100 %
-and prints a ready-to-paste block for config/throw_lab.yaml plus a plot of the arm and the ball path.
+  5. how far the ball misses when the gripper opens early/late or the release speed is off (timing sensitivity)
+  6. optionally the release angle (20-55 deg) with the smallest landing spread for the gripper jitter
+  7. the pick pose to teach when the throw uses the other elbow branch than the current pick
+and prints a ready-to-paste block for config/throw_lab.yaml, can write a complete params file, and saves plots
+to docs/ for the report.
 
 Usage (from ~/ros2_ws/src/throw_robot; inputs default to config/design_throw.yaml):
-  python3 tools/design_throw.py                                   # search the release pose
-  python3 tools/design_throw.py --distance 1.8 --angle 35         # override inputs
+  python3 tools/design_throw.py                                   # one angle (release.angle_deg)
+  python3 tools/design_throw.py --sweep                           # search the angle too (20-55 deg)
+  python3 tools/design_throw.py --sweep --out-yaml config/throw_lab_fast.yaml    # write the fast config
+  python3 tools/design_throw.py --branch positive --min-flight 0.6 # keep the current elbow-up pick
   python3 tools/design_throw.py --release-pose 4.45 -1.6 0.8 -2.39 4.71 3.0892   # fixed release pose
-  python3 tools/design_throw.py --out-yaml /tmp/throw_designed.yaml   # complete throw_node params file
   python3 tools/design_throw.py --evaluate config/throw_lab.yaml      # where does an EXISTING config throw?
 Afterwards, ALWAYS: check_throw with the new params, run it in the simulation, then the real robot at low speed.
 
@@ -23,6 +27,9 @@ Model limits (state them in the report):
     the gripper opens (the fingers' opening time is treated as part of gripper.latency);
   * the robot follows the planned trajectory exactly AND at 100 % speed: the scaled_joint_trajectory_controller
     slows the whole trajectory down with the pendant slider, so every velocity is multiplied by the slider value;
+  * gripper jitter = the opening delay varies by up to +-half a gripper control cycle around its mean (the mean
+    is compensated by gripper.latency): +-50 ms at 10 Hz, +-10 ms at 50 Hz (measured on the real gripper at
+    10 Hz: 207-323 ms, i.e. about +-58 ms);
   * nominal UR10e DH parameters unless tool.kinematics_file gives this robot's calibration;
   * the only obstacles it knows are the base plane (min_height), a wall behind the robot (max_behind) and the
     upper arm (min_self_distance): NOT the real cell. The simulation and a slow real run stay mandatory.
@@ -40,12 +47,14 @@ G = 9.81                     # m/s^2
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
           'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
 PLANAR = [1, 2, 3]           # shoulder_lift, elbow, wrist_1: the only joints throw_node may move in the swing
-LIFT = 1                     # throw_node triggers the release on the shoulder_lift position (TRIGGER_JOINT)
+LIFT, ELBOW = 1, 2           # throw_node triggers the release on the shoulder_lift position (TRIGGER_JOINT)
 POSITION_LIMITS = [(-2 * math.pi, 2 * math.pi)] * 6
-POSITION_LIMITS[2] = (-math.pi, math.pi)          # UR10e elbow: +-180 deg (ur_description joint_limits.yaml)
+POSITION_LIMITS[ELBOW] = (-math.pi, math.pi)      # UR10e elbow: +-180 deg (ur_description joint_limits.yaml)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_CONFIG = os.path.join(os.path.dirname(HERE), 'config', 'design_throw.yaml')
+PKG = os.path.dirname(HERE)
+DEFAULT_CONFIG = os.path.join(PKG, 'config', 'design_throw.yaml')
+DEFAULT_DOCS = os.path.join(PKG, 'docs')
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -162,10 +171,10 @@ class Arm:
 # and wrist_3 fixed, the whole swing AND the ball's flight stay in one vertical plane. In that plane we use
 #     s = p . u   horizontal, u = unit vector perpendicular to a, pointing "forward" (the side the pick is on)
 #     z = p . e_z height above the base plane
-# The plane is shifted sideways from the base axis by  e = p_tcp . a  (constant during the swing; about 0.3 m
-# for the UR10e because of the shoulder/wrist offsets d4, d6 and the tool). A target at horizontal distance D
-# from the base axis therefore lies at  s_target = sqrt(D^2 - e^2)  in the plane, and shoulder_pan has to turn
-# the plane through the target (the script prints the target's base-frame position to mark it on the floor).
+# The plane is shifted sideways from the base axis by  e = p_tcp . a  (constant during the swing; about 0.17 m
+# here because of the shoulder/wrist offsets d4, d6 and the tool). A target at horizontal distance D from the
+# base axis therefore lies at  s_target = sqrt(D^2 - e^2)  in the plane, and shoulder_pan has to turn the plane
+# through the target (the script prints the target's base-frame position to mark it on the floor).
 class Plane:
     def __init__(self, arm, q_ref):
         axis_frames, _ = arm.frames(q_ref)
@@ -187,7 +196,81 @@ class Plane:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 3. Ballistics (no air drag)
+# 3. Elbow branch and the pick pose to teach (inverse kinematics in the plane)
+# ---------------------------------------------------------------------------------------------------------------
+# shoulder -> elbow -> wrist_1 is a planar two-link arm (links |a2| = 0.6127 m, |a3| = 0.57155 m). For a given
+# wrist_1 position there are two solutions, mirror images about the shoulder-wrist line: the elbow on one side
+# or the other. Their elbow angles have opposite signs (elbow_branch "positive" / "negative"; our current pick,
+# elbow +2.13 at the table, is positive). Going from one branch to the other means passing the stretched arm
+# (elbow 0): a large sweeping motion. So the pick should be in the same branch as the throw.
+# Same ball point AND same gripper orientation in the other branch: the gripper orientation in the plane only
+# depends on the sum lift + elbow + wrist_1 (parallel axes) and the ball point sits at a fixed offset from the
+# wrist_1 axis for a fixed sum. So keep the sum, solve the two-link problem for the wrist_1 point in the other
+# branch (Newton iteration on the forward kinematics, works for DH and calibration files alike), and
+#     wrist_1 = sum - lift - elbow.
+def branch_sign(branch):
+    return {'positive': 1.0, 'negative': -1.0}.get(branch, 0.0)
+
+
+def wrap_near(x, ref):
+    """x + k * 2 pi closest to ref (same physical angle, fewest turns away from ref)."""
+    return x + 2 * math.pi * round((ref - x) / (2 * math.pi))
+
+
+def planar_ik(arm, plane, q_ref, tcp_sz, branch):
+    """Joint values with pan / wrist_2 / wrist_3 and the gripper orientation of q_ref whose ball point lies at
+    tcp_sz (plane coordinates), elbow in the given branch. None if out of reach."""
+    sign = branch_sign(branch)
+    q_ref = np.asarray(q_ref, dtype=float)
+    total = q_ref[1] + q_ref[2] + q_ref[3]
+
+    def wrist(q):
+        return np.array(plane.sz(arm.frames(q)[0][3][:3, 3]))
+
+    w_target = wrist(q_ref) + np.subtract(tcp_sz, plane.sz(arm.tcp(q_ref)))
+    for lift0 in np.linspace(-math.pi, math.pi, 9):
+        for elbow0 in (0.5, 1.2, 2.0, 2.8):
+            q = q_ref.copy()
+            q[1], q[2] = lift0, sign * elbow0
+            for _ in range(60):
+                r = wrist(q) - w_target
+                if np.linalg.norm(r) < 1e-11:
+                    break
+                jac = np.zeros((2, 2))
+                for c, k in enumerate((1, 2)):
+                    h = np.zeros(6)
+                    h[k] = 1e-7
+                    jac[:, c] = (wrist(q + h) - wrist(q - h)) / 2e-7
+                step = np.linalg.lstsq(jac, -r, rcond=None)[0]
+                q[1:3] += np.clip(step, -0.3, 0.3)
+            q[2] = math.remainder(q[2], 2 * math.pi)      # elbow in [-pi, pi]: the sign is the branch
+            if np.linalg.norm(wrist(q) - w_target) < 1e-9 and q[2] * sign > 0.02:
+                q[1] = wrap_near(q[1], q_ref[1])
+                q[3] = wrap_near(total - q[1] - q[2], q_ref[3])
+                if np.linalg.norm(np.subtract(plane.sz(arm.tcp(q)), tcp_sz)) < 1e-6:
+                    return q
+    return None
+
+
+def choose_pick(ctx, branch, raise_spec):
+    """Pick pose in the requested elbow branch. Same ball point as the reference pick if possible; else the
+    lowest ball position raised straight up (a ball stand) at which the elbow stays clear. Returns
+    (pick, raise_m, note)."""
+    ref = ctx['q_ref_original']
+    if branch_sign(branch) == 0.0 or ref[ELBOW] * branch_sign(branch) > 0:
+        return ref.copy(), 0.0, 'reference pick (already in this branch)'
+    s, z = ctx['plane'].sz(ctx['arm'].tcp(ref))
+    lo, hi, step = (float(x) for x in raise_spec)
+    for dz in np.arange(lo, hi + step / 2, step):
+        q = planar_ik(ctx['arm'], ctx['plane'], ref, (s, z + dz), branch)
+        if q is not None and pose_problem(ctx, q, no_height=('tcp',)) is None:
+            return q, float(dz), ('same ball point, other elbow branch' if dz < 1e-9 else
+                                  f'ball {dz:.2f} m higher than the reference pick (stand)')
+    return None, None, f'no {branch}-elbow pick up to {hi:.2f} m above the reference ball position'
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 4. Ballistics (no air drag)
 # ---------------------------------------------------------------------------------------------------------------
 # The ball leaves at (s0, z0) with speed v at angle alpha above the horizontal:
 #     s(t) = s0 + v cos(alpha) t,        z(t) = z0 + v sin(alpha) t - g t^2 / 2
@@ -197,6 +280,13 @@ class Plane:
 # Flight time t_f = ds / (v cos(alpha)); highest point z0 + (v sin(alpha))^2 / (2 g) if alpha > 0.
 # We also require the ball to come DOWN onto the target (vertical speed v sin(alpha) - g t_f <= 0): a target
 # above the release point could otherwise be "hit" on the way up, which is useless for a cup or a bin.
+#
+# The maximum-range angle. For a fixed speed v, released H = z0 - h above the target height, the range is
+#     R(alpha) = v cos(alpha) / g * ( v sin(alpha) + sqrt(v^2 sin^2(alpha) + 2 g H) )
+# It is largest at  tan(alpha*) = v / sqrt(v^2 + 2 g H)   (45 deg for H = 0, LOWER when released above the
+# target). At alpha* dR/dalpha = 0: a small error in the release DIRECTION does not move the landing point (to
+# first order), and alpha* is also the angle that needs the LEAST speed for a given distance. Away from alpha*
+# every direction error moves the landing point. Section 7 shows how this enters the timing sensitivity.
 def release_speed(ds, dz, alpha):
     """Speed that hits (ds, dz) from the release point at angle alpha (rad) while descending, else None."""
     denom = 2.0 * math.cos(alpha) ** 2 * (ds * math.tan(alpha) - dz)
@@ -206,6 +296,10 @@ def release_speed(ds, dz, alpha):
     if v * math.sin(alpha) - G * ds / (v * math.cos(alpha)) > 1e-12:
         return None
     return v
+
+
+def max_range_angle(v, height_above_target):
+    return math.atan(v / math.sqrt(v * v + 2 * G * max(height_above_target, -v * v / (2 * G) + 1e-9)))
 
 
 def landing(s0, z0, vs, vz, h):
@@ -219,7 +313,7 @@ def landing(s0, z0, vs, vz, h):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 4. Jacobian: joint velocities -> tool velocity
+# 5. Jacobian: joint velocities -> tool velocity
 # ---------------------------------------------------------------------------------------------------------------
 # Joint k turning at qd_k about axis w_k through point o_k moves the TCP p with velocity  qd_k * w_k x (p - o_k).
 # Only the three planar joints move, so in plane coordinates
@@ -270,25 +364,33 @@ def solve_joint_velocities(jac, v, limits, mode='minmax'):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 5. Swing timing: windup / follow from throw_node's spline rule
+# 6. Swing timing: windup / follow from throw_node's spline rule
 # ---------------------------------------------------------------------------------------------------------------
 # throw_node sends ONE trajectory windup (v = 0) -> release (v = qd) -> follow (v = 0); the controller joins
 # points that have positions AND velocities with cubic (Hermite) splines. For one joint on windup -> release
 # (duration T, distance D = r - w, end velocity v):
 #     q(t) = w + c2 t^2 + c3 t^3,   c2 = (3D - vT) / T^2,   c3 = (vT - 2D) / T^3
-#     acceleration at the start  2 c2 >= 0          <=>  vT <= 3D    else the arm first moves BACKWARDS
-#                                                                    (overshoot: throw_node aborts)
-#     acceleration at the release (4vT - 6D)/T^2 >= 0  <=>  vT >= 1.5D  else the speed peaks BEFORE the release
-#                                                                    (throw_node warns)
-# We take the middle, vT = 2D  =>  c3 = 0: a pure parabola = CONSTANT acceleration qd/T from rest. All joints
-# share the profile (t/T)^2, so the arm moves along a straight line in joint space and reaches the release speed
-# exactly at the release pose. Same for release -> follow with constant deceleration qd/T_f:
-#     windup = release - qd T / 2,        follow = release + qd T_f / 2
-# T (T_f) = the LONGEST time in limits.swing_time (follow_time) that keeps the acceleration qd/T below
-# limits.joint_acceleration, every pose along the way inside the joint limits and clear of the base plane,
-# the wall behind and the upper arm, and that keeps the release trigger working: shoulder_lift must travel
-# >= 0.05 rad and T/2 > gripper latency (throw_node fires "open" latency*qd before the release pose, which must
-# still lie after the windup pose).
+#     acceleration at the start    2 c2 = 2 v (3/k - 1) / T       with k = vT / D
+#     acceleration at the release  2 c2 + 6 c3 T = v (4 - 6/k) / T
+#   k <= 3 else the arm first moves BACKWARDS (overshoot: throw_node aborts);
+#   k >= 1.5 else the speed peaks BEFORE the release (throw_node warns). We allow 1.5 <= k <= 3 (swing.vt_ratio):
+#   k = 2   (default): c3 = 0, a parabola = CONSTANT acceleration v/T, speed still rising at the release;
+#   k = 1.5: zero acceleration AT the release (speed at its peak), 2v/T at the start.
+# release -> follow (duration T_f, distance D_f, k_f = v T_f / D_f), q = r + v t + b2 t^2 + b3 t^3:
+#     b2 = (3 D_f - 2 v T_f) / T_f^2,  b3 = (v T_f - 2 D_f) / T_f^3
+#     acceleration right after the release  2 b2 = v (6/k_f - 4) / T_f   (k_f = 2: constant deceleration v/T_f)
+# All joints of a segment use the same k, so they share one time profile and the arm moves along a straight line
+# in joint space. Poses:   windup = release - qd T / k,    follow = release + qd T_f / k_f.
+# T (T_f) = the LONGEST time in limits.swing_time (follow_time) that keeps the accelerations below
+# limits.joint_acceleration, every pose along the way inside the joint limits and clear of the base plane, the
+# wall behind and the upper arm, and that keeps the release trigger working: shoulder_lift must travel >= 0.05 rad
+# and the latency-compensated trigger point (release - qd * latency) must still lie after the windup pose,
+# i.e. T > k * latency.
+def accel_factors(k_w, k_f):
+    """Largest |joint acceleration| as a multiple of |qd|/T (windup) and |qd|/T_f (follow)."""
+    return max(abs(2 * (3 / k_w - 1)), abs(4 - 6 / k_w)), max(abs(6 / k_f - 4), abs(2 - 6 / k_f))
+
+
 def pose_problem(ctx, q, no_height=()):
     """None if the pose is fine, else a short reason. no_height: points exempt from min_height (the ball point
     on the transfer moves: at pick it is down at the table on purpose)."""
@@ -316,8 +418,8 @@ def pose_problem(ctx, q, no_height=()):
 
 def path_problem(ctx, q0, q1, samples=25, no_height=()):
     """Check poses along the straight joint-space line q0 -> q1. Every segment throw_node sends moves on such a
-    line: all joints of one segment share the same time profile (constant acceleration in the swing, the
-    rest-to-rest cubic on the transfer moves), only the speed along the line differs."""
+    line: all joints of one segment share the same time profile (swing splines with one k, the rest-to-rest
+    cubic on the transfer moves), only the speed along the line differs."""
     for k in range(samples + 1):
         reason = pose_problem(ctx, q0 + (q1 - q0) * k / samples, no_height)
         if reason:
@@ -329,20 +431,22 @@ def choose_time(ctx, q_release, qd6, segment):
     """Longest feasible time for 'swing' (windup -> release) or 'follow' (release -> follow).
     Returns (time, end_pose, None) or (None, None, reason)."""
     lim = ctx['limits']
+    k_w, k_f = ctx['vt_ratio']
     lo, hi = lim['swing_time'] if segment == 'swing' else lim['follow_time']
-    sign = -1.0 if segment == 'swing' else 1.0
+    sign, k = (-1.0, k_w) if segment == 'swing' else (1.0, k_f)
+    factor = accel_factors(k_w, k_f)[0 if segment == 'swing' else 1]
     peak = float(np.max(np.abs(qd6)))
     reason = 'no time in range'
     for T in np.arange(hi, lo - 1e-9, -lim['time_step']):
         T = round(float(T), 3)
-        if peak / T > lim['joint_acceleration']:
-            return None, None, f'acceleration > limits.joint_acceleration even at {T:.2f} s'
+        if factor * peak / T > lim['joint_acceleration']:
+            return None, None, 'acceleration > limits.joint_acceleration'
         if segment == 'swing':
-            if abs(qd6[LIFT]) * T / 2 < 0.05:
+            if abs(qd6[LIFT]) * T / k < 0.05:
                 return None, None, 'shoulder_lift travels < 0.05 rad (release trigger needs it)'
-            if T / 2 <= ctx['latency']:
-                return None, None, f'swing too short for gripper latency {ctx["latency"]} s (need T > 2*latency)'
-        q_end = q_release + sign * qd6 * T / 2
+            if T <= k * ctx['latency']:
+                return None, None, 'swing too short for the gripper latency (need T > vt_ratio * latency)'
+        q_end = q_release + sign * qd6 * T / k
         reason = path_problem(ctx, q_release, q_end)
         if reason is None:
             return T, q_end, None
@@ -350,14 +454,142 @@ def choose_time(ctx, q_release, qd6, segment):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 6. Design: evaluate one release pose, search over shoulder_lift / elbow
+# 7. Timing sensitivity: what if the gripper opens early/late, or the release speed is off?
+# ---------------------------------------------------------------------------------------------------------------
+# Opening dt early (dt < 0) releases the ball from the windup spline, dt late from the follow spline (section 6).
+# The ball then flies from FK(q(dt)) with J(q(dt)) qdot(dt). We report the landing error (+ = too far) for
+# +-10, +-25, +-50 ms and +-5 % release speed, and the SPREAD = max - min landing error over a whole jitter window
+# [-J, +J] (the gripper opens somewhere in it). J = half a gripper control cycle: 50 ms at 10 Hz, 10 ms at 50 Hz.
+#
+# Why the spread depends on the angle and on the swing profile (first order; sensitivity() checks it numerically):
+# a free ball's landing point R does not change along its own flight path: moving the release point by v dt
+# while the velocity changes by -g e_z dt leaves R unchanged. The arm however changes the ball velocity by
+# a_tcp dt (the acceleration of the ball point on the arm). So opening dt late moves the landing point by
+#     dR/d(dt) = dR/d(velocity) . (a_tcp + g e_z)
+# Split the bracket along the ball velocity (tangential t) and across it (normal n):
+#     dR/d(dt) = dR/dv * (a_t + g sin(alpha))          <- SPEED term
+#              + (1/v) dR/dalpha * (a_n + g cos(alpha)) <- ANGLE term
+# The maximum-range angle effect (section 4): at alpha* dR/dalpha = 0, so the ANGLE term vanishes, and the
+# rotating arm's large normal (centripetal, v^2/r) acceleration does not matter. Our best designs always end up
+# within a few degrees of alpha* (it is also the angle that needs the least speed for the distance), so this
+# term stays below ~1 mm/ms. What is left is the SPEED term, dR/dv ~ 2 R / v (range grows ~v^2):
+#   * g sin(alpha): released later, the ball has "missed" the deceleration gravity would have given it along
+#     its path -> a FLATTER throw (small alpha) is less sensitive;
+#   * a_t: the ball point is still accelerating at the release (vt_ratio 2 = constant acceleration ~ v/T)
+#     -> opening EARLY gives a slower ball. Lower angles need less speed, so a_t is smaller too. After the
+#     release the follow decelerates (a_t < 0) and partly cancels g sin(alpha): opening LATE costs much less.
+# Result for the 1.5 m target (2026-12-17): the spread grows steadily with the angle (20 deg: 24 cm, 30 deg:
+# 44 cm for +-50 ms); vt_ratio 1.5 (no joint acceleration at the release) lowers it further (20 deg: 18 cm).
+# The flip side of flat throws: the ball arrives flatter (see 'arrives at' in the report): worse for a cup.
+
+
+def state_at(d, dt):
+    """Joint positions and velocities dt seconds after the planned release (negative = before)."""
+    k_w, k_f = d.get('vt_ratio', (2.0, 2.0))
+    r, v = d['release'], d['qd']
+    if dt <= 0.0:
+        T = d['T']
+        tau = T + dt                                   # time since the windup pose
+        D = v * T / k_w
+        c2, c3 = (3 * D - v * T) / T ** 2, (v * T - 2 * D) / T ** 3
+        return r - D + c2 * tau ** 2 + c3 * tau ** 3, 2 * c2 * tau + 3 * c3 * tau ** 2
+    Tf = d['Tf']
+    Df = v * Tf / k_f
+    b2, b3 = (3 * Df - 2 * v * Tf) / Tf ** 2, (v * Tf - 2 * Df) / Tf ** 3
+    return r + v * dt + b2 * dt ** 2 + b3 * dt ** 3, v + 2 * b2 * dt + 3 * b3 * dt ** 2
+
+
+def ball_from(ctx, q, qdot6, scale=1.0):
+    jac, p = planar_jacobian(ctx['arm'], q, ctx['plane'])
+    vs, vz = jac @ (np.asarray(qdot6)[PLANAR] * scale)
+    s0, z0 = ctx['plane'].sz(p)
+    return s0, z0, float(vs), float(vz)
+
+
+def miss(ctx, q, qdot6, scale=1.0):
+    s0, z0, vs, vz = ball_from(ctx, q, qdot6, scale)
+    hit = landing(s0, z0, vs, vz, ctx['height'])
+    return None if hit is None else hit[0] - ctx['s_target']
+
+
+def spread(ctx, d, window, samples=21):
+    """max - min landing error when the gripper opens anywhere in [-window, +window] s."""
+    errors = []
+    for dt in np.linspace(-window, window, samples):
+        m = miss(ctx, *state_at(d, dt))
+        if m is None:
+            return math.inf
+        errors.append(m)
+    return max(errors) - min(errors)
+
+
+# throw_node's release trigger compensates the gripper latency L assuming CONSTANT speed: it sends "open" when
+#     q_lift(t) + qdot_lift(t) * L  reaches  q_lift(release)
+# (q, qdot measured on /joint_states). But the arm is still ACCELERATING during the last L seconds of the swing,
+# so it covers that distance in less than L: the gripper opens LATE by a fixed amount. That offset is
+# systematic (same every throw at 100 % slider), unlike the jitter. Mock check 2026-12-17 (20 deg design,
+# L = 0.25 s): predicted +28.1 ms, throw_node measured RELEASE ERROR +28.78 ms (+ the usual ~0.7 ms timer delay).
+def node_trigger_offset(ctx, d):
+    """Seconds the gripper opens after the planned release with throw_node's constant-speed latency
+    compensation (+ = late). 0 without latency."""
+    lat = ctx['latency']
+    if lat <= 0.0:
+        return 0.0
+    r, sign = d['release'][LIFT], math.copysign(1.0, d['qd'][LIFT])
+
+    def f(t):
+        q, qd = state_at(d, t)
+        return sign * (q[LIFT] + qd[LIFT] * lat - r)
+
+    lo, hi = -d['T'], 0.0                   # f(lo) < 0 (at the windup, at rest), f(0) = |v| L > 0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if f(mid) < 0 else (lo, mid)
+    return hi + lat
+
+
+def sensitivity(ctx, d):
+    sens = {'timing': {}, 'speed': {}, 'spread': {}}
+    for ms in ctx['sens']['timing_ms']:
+        for dt in (-ms, ms):
+            sens['timing'][dt] = miss(ctx, *state_at(d, dt / 1000.0))
+    for f in (-ctx['sens']['speed_error'], ctx['sens']['speed_error']):
+        sens['speed'][f] = miss(ctx, d['release'], d['qd'], 1.0 + f)
+    for ms in ctx['sens']['timing_ms']:
+        sens['spread'][ms] = spread(ctx, d, ms / 1000.0)
+    vals = [m for m in sens['speed'].values() if m is not None]
+    sens['speed_spread'] = max(vals) - min(vals) if len(vals) == 2 else math.inf
+    # first-order decomposition at the release (see the comment above)
+    eps = 1e-4
+
+    def tool_velocity(dt):
+        s0, z0, vs, vz = ball_from(ctx, *state_at(d, dt))
+        return np.array([vs, vz])
+
+    v0 = tool_velocity(0.0)
+    t_hat = v0 / np.linalg.norm(v0)
+    m0 = miss(ctx, *state_at(d, 0.0))
+    sens['slope'] = {'early': (m0 - miss(ctx, *state_at(d, -eps))) / eps,
+                     'late': (miss(ctx, *state_at(d, eps)) - m0) / eps}
+    sens['a_t'] = {'early': float((v0 - tool_velocity(-eps)) @ t_hat / eps),
+                   'late': float((tool_velocity(eps) - v0) @ t_hat / eps)}
+    sens['g_sin'] = G * t_hat[1]
+    sens['node_offset'] = node_trigger_offset(ctx, d)
+    sens['node_offset_miss'] = miss(ctx, *state_at(d, sens['node_offset']))
+    sens['alpha_star'] = max_range_angle(float(np.linalg.norm(v0)), d['z0'] - ctx['height'])
+    return sens
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 8. Design: evaluate one release pose, search over shoulder_lift / elbow (one elbow branch), sweep the angle
 # ---------------------------------------------------------------------------------------------------------------
 def evaluate_release(ctx, q_r):
     """Release-pose part of a design: tool point, needed speed, joint velocities. dict with 'problem' if not ok."""
     plane, lim = ctx['plane'], ctx['limits']
     jac, p = planar_jacobian(ctx['arm'], q_r, plane)
     s0, z0 = plane.sz(p)
-    d = {'release': np.array(q_r, dtype=float), 's0': s0, 'z0': z0, 'problem': None}
+    d = {'release': np.array(q_r, dtype=float), 's0': s0, 'z0': z0, 'problem': None,
+         'alpha': ctx['alpha'], 'vt_ratio': tuple(ctx['vt_ratio'])}
     if ctx['s_target'] - s0 < ctx['min_flight']:
         d['problem'] = 'release too close to the target (release.min_flight_distance)'
         return d
@@ -377,6 +609,8 @@ def evaluate_release(ctx, q_r):
     d.update(speed=v, v_vec=v_vec, qd=qd6, usage=float(np.max(np.abs(qd3) / limits3)))
     if d['usage'] > 1.0:
         d['problem'] = 'joint speed limit exceeded'
+    elif float(np.max(np.abs(qd3))) > lim['node_max_joint_velocity']:
+        d['problem'] = 'faster than limits.node_max_joint_velocity'
     elif v > lim['tool_speed']:
         d['problem'] = 'tool speed limit exceeded'
     else:
@@ -394,7 +628,9 @@ def complete_design(ctx, d):
     if Tf is None:
         d['problem'] = f'follow: {why}'
         return d
-    d.update(T=T, Tf=Tf, windup=w, follow=f, accel=float(np.max(np.abs(d['qd']))) / min(T, Tf))
+    fw, ff = accel_factors(*ctx['vt_ratio'])
+    peak = float(np.max(np.abs(d['qd'])))
+    d.update(T=T, Tf=Tf, windup=w, follow=f, accel=max(fw * peak / T, ff * peak / Tf))
     # Transfer moves pick -> windup and follow -> pick (rest-to-rest, peak speed 1.5 * distance / time): must be
     # clear too, and slow enough for throw_node's arm.max_joint_velocity of the reference params.
     pick = ctx['q_ref']
@@ -415,33 +651,66 @@ def complete_design(ctx, d):
     return d
 
 
+def objective(ctx, d):
+    """Ranking: 'spread' = landing spread for the configured gripper jitter; 'usage' = joint-speed use."""
+    if ctx['objective'] == 'usage':
+        return d['usage']
+    return spread(ctx, d, ctx['sens']['jitter_ms'] / 1000.0)
+
+
 def search(ctx, cfg):
     lifts = np.arange(*_range(cfg['search']['shoulder_lift']))
     elbows = np.arange(*_range(cfg['search']['elbow']))
+    sign = branch_sign(ctx['branch'])
+    if sign:
+        elbows = elbows[elbows * sign > 0.02]          # only the chosen elbow branch (no flip)
     candidates, rejected = [], {}
     for lift in lifts:
         for elbow in elbows:
-            q = ctx['q_ref'].copy()
+            # pan, wrist_1, wrist_2, wrist_3 from the REFERENCE pick (the taught pick may differ in wrist_1)
+            q = ctx['q_ref_original'].copy()
             q[1], q[2] = lift, elbow
             d = evaluate_release(ctx, q)
             if d['problem']:
                 rejected[d['problem']] = rejected.get(d['problem'], 0) + 1
             else:
                 candidates.append(d)
-    candidates.sort(key=lambda d: d['usage'])          # least peak joint-speed use first
+    candidates.sort(key=lambda d: d['usage'])
     designs = []
-    for d in candidates:
+    for d in candidates[:cfg['search'].get('max_complete', 400)]:
         complete_design(ctx, d)
         if d['problem']:
-            key = d['problem'].split(':')[0] + ': ' + d['problem'].split(': ', 1)[1].split(' (')[0]
+            key = d['problem'].split(' (')[0]
             rejected[key] = rejected.get(key, 0) + 1
             continue
-        if any(np.max(np.abs(d['release'] - o['release'])) < 0.2 for o in designs):
-            continue                                   # list clearly different alternatives only
+        d['score'] = objective(ctx, d)
         designs.append(d)
-        if len(designs) >= cfg['search']['top']:
+    designs.sort(key=lambda d: d['score'])
+    distinct = []
+    for d in designs:                                  # list clearly different alternatives only
+        if all(np.max(np.abs(d['release'] - o['release'])) >= 0.2 for o in distinct):
+            distinct.append(d)
+        if len(distinct) >= cfg['search']['top']:
             break
-    return designs, len(lifts) * len(elbows), rejected
+    return distinct, len(lifts) * len(elbows), rejected
+
+
+def sweep_angles(ctx, cfg):
+    """Best design per release angle. Returns a list of (angle_deg, design or None)."""
+    lo, hi, step = (float(x) for x in cfg['sweep']['angle_deg'])
+    rows = []
+    for ang in np.arange(lo, hi + step / 2, step):
+        ctx['alpha'] = math.radians(float(ang))
+        designs, _, _ = search(ctx, cfg)
+        d = designs[0] if designs else None
+        if d is not None:
+            d['sens'] = sensitivity(ctx, d)
+        rows.append((float(ang), d))
+        tag = 'no feasible design' if d is None else (
+            f"{d['speed']:.2f} m/s, peak {d['usage']:.0%}, spread +-10 ms {d['sens']['spread'][10] * 100:5.1f} cm, "
+            f"+-50 ms {d['sens']['spread'][50] * 100:5.1f} cm, +-5 % speed {d['sens']['speed_spread'] * 100:5.1f} cm")
+        print(f'  {ang:5.1f} deg: {tag}', flush=True)
+    return rows
 
 
 def _range(spec):
@@ -450,47 +719,24 @@ def _range(spec):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 7. Sensitivity: what if the gripper opens early/late, or the speed slider is below 100 %?
-# ---------------------------------------------------------------------------------------------------------------
-# Opening dt late releases the ball from the follow spline:  q = r + qd dt - qd dt^2 / (2 T_f),
-# qdot = qd (1 - dt / T_f); opening early (dt < 0) from the windup spline: q = r + qd dt + qd dt^2 / (2 T),
-# qdot = qd (1 + dt / T). The ball then flies from FK(q) with J(q) qdot. The pendant slider k (< 1) slows the
-# whole trajectory down: same poses, every velocity times k.
-def state_at(d, dt):
-    if dt <= 0.0:
-        return d['release'] + d['qd'] * dt + d['qd'] * dt * dt / (2 * d['T']), d['qd'] * (1 + dt / d['T'])
-    return d['release'] + d['qd'] * dt - d['qd'] * dt * dt / (2 * d['Tf']), d['qd'] * (1 - dt / d['Tf'])
-
-
-def ball_from(ctx, q, qdot6, scale=1.0):
-    jac, p = planar_jacobian(ctx['arm'], q, ctx['plane'])
-    vs, vz = jac @ (np.asarray(qdot6)[PLANAR] * scale)
-    s0, z0 = ctx['plane'].sz(p)
-    return s0, z0, float(vs), float(vz)
-
-
-def miss(ctx, q, qdot6, scale=1.0):
-    s0, z0, vs, vz = ball_from(ctx, q, qdot6, scale)
-    hit = landing(s0, z0, vs, vz, ctx['height'])
-    return None if hit is None else hit[0] - ctx['s_target']
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# 8. Output
+# 9. Output
 # ---------------------------------------------------------------------------------------------------------------
 def fmt_pose(q):
     return '[' + ', '.join(f'{x:.4f}' for x in q) + ']'
 
 
+def cm(m):
+    return 'never lands' if m is None or not math.isfinite(m) else f'{m * 100:+6.1f} cm'
+
+
 def yaml_block(ctx, d):
-    pick = ctx['reference']['poses']['pick']
     t = dict(ctx['reference']['timing'], swing=d['T'], follow=d['Tf'], to_windup=d['to_windup'],
              to_pick=d['to_pick'])
     lines = [
         f"    # --- tools/design_throw.py: target {ctx['distance']:.2f} m, height {ctx['height']:.2f} m, "
-        f"release {math.degrees(ctx['alpha']):.0f} deg at {d['speed']:.2f} m/s ---",
+        f"release {math.degrees(d['alpha']):.1f} deg at {d['speed']:.2f} m/s ---",
         '    poses:',
-        f'      pick:    {fmt_pose(pick)}',
+        f"      pick:    {fmt_pose(ctx['q_ref'])}",
         f"      windup:  {fmt_pose(d['windup'])}",
         f"      release: {fmt_pose(d['release'])}",
         f"      follow:  {fmt_pose(d['follow'])}",
@@ -512,79 +758,128 @@ _ParamsDumper.add_representer(
 
 
 def params_file(ctx, d):
-    """Complete throw_node params dict: the reference file with the designed swing put in."""
+    """Complete throw_node params dict: the reference file with the designed swing (and pick) put in, the node
+    speed limit raised to limits.node_max_joint_velocity and gripper.latency set to the design's latency."""
     params = copy.deepcopy(ctx['reference_file'])
     p = params['throw_node']['ros__parameters']
     p['poses'].update(**{k: [round(float(x), 4) for x in d[k]] for k in ('windup', 'release', 'follow')})
+    if ctx['pick_changed']:
+        p['poses']['pick'] = [round(float(x), 4) for x in ctx['q_ref']]
     p['swing']['release_velocity'] = {JOINTS[k]: float(round(d['qd'][k], 4)) for k in PLANAR}
     p['timing'].update(swing=float(d['T']), follow=float(d['Tf']), to_windup=float(d['to_windup']),
                        to_pick=float(d['to_pick']))
+    p['arm']['max_joint_velocity'] = float(ctx['limits']['node_max_joint_velocity'])
+    p['gripper']['latency'] = float(ctx['latency'])
     return params
+
+
+def write_params(ctx, d, path):
+    lim = ctx['limits']
+    header = [
+        f'# Generated by tools/design_throw.py from {os.path.relpath(ctx["reference_path"], PKG)} '
+        f'(do not edit by hand: re-run the tool).',
+        f"# FAST throw: target {ctx['distance']:.2f} m / height {ctx['height']:.2f} m, release "
+        f"{math.degrees(d['alpha']):.1f} deg at {d['speed']:.2f} m/s, elbow branch {ctx['branch']}.",
+        f"# arm.max_joint_velocity {lim['node_max_joint_velocity']} (swing peak "
+        f"{float(np.max(np.abs(d['qd']))):.2f} rad/s); transfer moves are timed for "
+        f"{ctx['reference'].get('arm', {}).get('max_joint_velocity', 1.0)} rad/s.",
+        f"# gripper.latency {ctx['latency']} s = measured mean of the real gripper at 10 Hz (5 pairs): re-measure.",
+        f"# throw_node opens {node_trigger_offset(ctx, d) * 1000:+.0f} ms late every throw (its latency compensation "
+        f"assumes constant speed): RELEASE ERROR shows it.",
+        '# Only works at 100 % speed slider (slider scales every velocity). Use ONLY with the lab supervisor\'s OK:',
+        '#   check_throw with this file -> simulation -> real robot.',
+    ]
+    if ctx['pick_changed']:
+        header.append(f'# NEW PICK POSE (elbow branch {ctx["branch"]}, {ctx["pick_note"]}): teach/verify it on the '
+                      f'pendant before the first run.')
+    with open(path, 'w') as f:
+        f.write('\n'.join(header) + '\n')
+        yaml.dump(params_file(ctx, d), f, Dumper=_ParamsDumper, sort_keys=False, default_flow_style=False)
+    print(f'\nWrote {os.path.abspath(path)}')
 
 
 def report(ctx, d):
     deg = math.degrees
     lim = ctx['limits']
     s0, z0 = d['s0'], d['z0']
-    t_f = (ctx['s_target'] - s0) / (d['speed'] * math.cos(ctx['alpha']))
+    t_f = (ctx['s_target'] - s0) / (d['speed'] * math.cos(d['alpha']))
     apex = z0 + max(0.0, d['v_vec'][1]) ** 2 / (2 * G)
     print(f"Release pose      {fmt_pose(d['release'])}")
     print(f'  ball point      s = {s0:+.3f} m (forward), z = {z0:+.3f} m (height)')
-    print(f"  ball            {d['speed']:.2f} m/s at {deg(ctx['alpha']):.0f} deg, flight {t_f:.2f} s, "
-          f'highest point {apex:.2f} m')
+    vz_end = d['v_vec'][1] - G * t_f
+    print(f"  ball            {d['speed']:.2f} m/s at {deg(d['alpha']):.1f} deg, flight {t_f:.2f} s, "
+          f'highest point {apex:.2f} m, arrives at {deg(math.atan2(-vz_end, d["v_vec"][0])):.0f} deg downwards')
     print('  joint speeds    ' + ', '.join(
         f"{JOINTS[k].replace('_joint', '')} {d['qd'][k]:+.3f} rad/s "
         f"({abs(d['qd'][k]) / lim['joint_velocity'][k]:.0%} of limit)" for k in PLANAR))
-    print(f"Swing             windup -> release {d['T']:.2f} s, release -> follow {d['Tf']:.2f} s, "
-          f"peak joint acceleration {d['accel']:.2f} rad/s^2")
+    print(f"Swing             windup -> release {d['T']:.2f} s, release -> follow {d['Tf']:.2f} s "
+          f"(vt_ratio {d['vt_ratio'][0]}/{d['vt_ratio'][1]}), peak joint acceleration {d['accel']:.2f} rad/s^2")
     print(f"  windup          {fmt_pose(d['windup'])}")
     print(f"  follow          {fmt_pose(d['follow'])}")
     print(f"Transfer moves    pick -> windup {d['to_windup']:.1f} s, follow -> pick {d['to_pick']:.1f} s "
           f"(slow enough for arm.max_joint_velocity of the reference params; paths clear)")
-    pick_elbow = ctx['q_ref'][2]
-    if pick_elbow * d['release'][2] < 0:
-        print(f"  WARNING: elbow changes sign (pick {pick_elbow:+.2f}, release {d['release'][2]:+.2f} rad): the "
-              f'arm flips between "elbow up" and "elbow down" and passes the STRETCHED arm on the transfer moves. '
-              f'Watch that motion in the sim, or teach a pick with the same elbow sign, or limit search.elbow.')
-    node_limit = ctx['reference'].get('arm', {}).get('max_joint_velocity')
+    print(f"Pick to teach     {fmt_pose(ctx['q_ref'])}  (elbow branch {ctx['branch']}: {ctx['pick_note']})")
+    if ctx['pick_changed']:
+        ref = ctx['q_ref_original']
+        print(f"  differs from the reference pick {fmt_pose(ref)}: lift {ctx['q_ref'][1] - ref[1]:+.3f}, elbow "
+              f"{ctx['q_ref'][2] - ref[2]:+.3f}, wrist_1 {ctx['q_ref'][3] - ref[3]:+.3f} rad; same pan/wrist_2/"
+              f"wrist_3 and the same gripper orientation")
     peak = float(np.max(np.abs(d['qd'])))
+    node_limit = ctx['reference'].get('arm', {}).get('max_joint_velocity')
     if node_limit is not None and peak > node_limit:
-        print(f'  NOTE: peak joint speed {peak:.2f} rad/s > arm.max_joint_velocity {node_limit} in the reference '
-              f'params: throw_node refuses it until that limit is raised (a safety decision: lab supervisor).')
-    print('Sensitivity (landing error along the throw, + = too far):')
-    for dt in (-0.05, -0.01, 0.01, 0.05):
-        q, qdot = state_at(d, dt)
-        m = miss(ctx, q, qdot)
-        print(f"  gripper opens {dt * 1000:+4.0f} ms  -> {'never lands' if m is None else f'{m * 100:+6.1f} cm'}")
+        print(f'  NOTE: peak joint speed {peak:.2f} rad/s > arm.max_joint_velocity {node_limit} of the reference '
+              f'params: use a separate params file with the higher limit (--out-yaml), lab supervisor decides.')
+    s = d.get('sens') or sensitivity(ctx, d)
+    d['sens'] = s
+    print('Timing sensitivity (landing error along the throw, + = too far):')
+    for ms in ctx['sens']['timing_ms']:
+        print(f"  gripper opens -/+{ms:2d} ms: {cm(s['timing'][-ms])} / {cm(s['timing'][ms])}   "
+              f"spread over [-{ms}, +{ms}] ms: {s['spread'][ms] * 100:5.1f} cm")
+    e = ctx['sens']['speed_error']
+    print(f"  release speed -/+{e:.0%}:  {cm(s['speed'][-e])} / {cm(s['speed'][e])}   spread "
+          f"{s['speed_spread'] * 100:5.1f} cm")
+    print(f"  gripper rate 10 Hz (jitter +-50 ms): spread {s['spread'].get(50, math.nan) * 100:.1f} cm;  "
+          f"50 Hz (+-10 ms): {s['spread'].get(10, math.nan) * 100:.1f} cm")
+    print(f"  why (first order): landing moves {s['slope']['early']:+.1f} mm per ms when opening early, "
+          f"{s['slope']['late']:+.1f} mm/ms late. Tangential acceleration of the ball point "
+          f"{s['a_t']['early']:+.1f} m/s^2 before / {s['a_t']['late']:+.1f} after the release, plus "
+          f"g sin(alpha) = {s['g_sin']:+.1f}; max-range angle for this speed and height "
+          f"{deg(s['alpha_star']):.1f} deg")
+    print(f"  throw_node trigger (assumes constant speed over the {ctx['latency']} s latency): opens "
+          f"{s['node_offset'] * 1000:+.1f} ms after the release pose -> {cm(s['node_offset_miss'])} (SYSTEMATIC, "
+          f"same every throw; the RELEASE ERROR line of throw_node shows it)")
     for k in (0.9, 0.5):
-        m = miss(ctx, d['release'], d['qd'], k)
-        print(f"  speed slider {k:4.0%}    -> {'never lands' if m is None else f'{m * 100:+6.1f} cm'}"
-              f'  (throws only work at 100 %)')
+        print(f"  speed slider {k:4.0%}: {cm(miss(ctx, d['release'], d['qd'], k))}  (throws only work at 100 %)")
 
 
-def plot(ctx, designs, path, title):
+def _plt():
     try:
         import matplotlib
         matplotlib.use('Agg')
         import matplotlib.pyplot as plt
+        return plt
     except ImportError:
-        print('(matplotlib not installed: no plot)')
+        print('(matplotlib not installed: no plots)')
+        return None
+
+
+def plot_design(ctx, d, path, title):
+    plt = _plt()
+    if plt is None:
         return
-    d = designs[0]
     plane, arm = ctx['plane'], ctx['arm']
     fig, ax = plt.subplots(figsize=(11, 6.5))
     order = ['base', 'shoulder', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3', 'tool0', 'tcp']
-    for name, q, style in (('windup', d['windup'], ':'), ('release', d['release'], '-'),
-                           ('follow', d['follow'], '--')):
+
+    def stick(q, style, color, label, lw=2):
         pts = arm.points(q)
         xy = np.array([plane.sz(pts[n]) for n in order])
-        ax.plot(xy[:, 0], xy[:, 1], style, color='0.3', marker='o', ms=3, lw=2, label=f'arm at {name}')
-    if 'pick' in ctx['reference']['poses']:
-        pts = arm.points(ctx['reference']['poses']['pick'])
-        xy = np.array([plane.sz(pts[n]) for n in order])
-        ax.plot(xy[:, 0], xy[:, 1], '-', color='0.8', lw=1, label='arm at pick')
-    path_pts = [plane.sz(arm.tcp(state_at(d, dt)[0]))
-                for dt in np.linspace(-d['T'], d['Tf'], 80)]
+        ax.plot(xy[:, 0], xy[:, 1], style, color=color, marker='o', ms=3, lw=lw, label=label)
+
+    stick(ctx['q_ref'], '-', '0.75', 'arm at pick', lw=1.5)
+    for name, style in (('windup', ':'), ('release', '-'), ('follow', '--')):
+        stick(d[name], style, '0.3', f'arm at {name}')
+    path_pts = [plane.sz(arm.tcp(state_at(d, dt)[0])) for dt in np.linspace(-d['T'], d['Tf'], 80)]
     ax.plot(*np.array(path_pts).T, color='tab:blue', lw=1, label='ball point during swing')
 
     def flight(q, qdot, scale=1.0):
@@ -595,8 +890,7 @@ def plot(ctx, designs, path, title):
 
     ax.plot(*flight(d['release'], d['qd']), color='tab:red', lw=2, label='ball (planned)')
     for dt, c in ((-0.05, 'tab:orange'), (0.05, 'tab:purple')):
-        q, qdot = state_at(d, dt)
-        ax.plot(*flight(q, qdot), color=c, lw=1, ls='--', label=f'gripper opens {dt * 1000:+.0f} ms')
+        ax.plot(*flight(*state_at(d, dt)), color=c, lw=1, ls='--', label=f'gripper opens {dt * 1000:+.0f} ms')
     ax.plot(ctx['s_target'], ctx['height'], 'kx', ms=12, mew=3, label='target')
     ax.axhline(0.0, color='k', lw=0.8)
     ax.axhline(ctx['limits']['min_height'], color='k', lw=0.5, ls=':', label='min_height')
@@ -608,8 +902,68 @@ def plot(ctx, designs, path, title):
     ax.legend(fontsize=8, loc='upper right')
     ax.set_title(title, fontsize=10)
     fig.tight_layout()
-    fig.savefig(path, dpi=120)
-    print(f'Plot: {os.path.abspath(path)}')
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f'Plot: {os.path.relpath(path)}')
+
+
+def plot_sensitivity(ctx, d, path, title):
+    plt = _plt()
+    if plt is None:
+        return
+    dts = np.linspace(-0.06, 0.06, 121)
+    errs = [miss(ctx, *state_at(d, dt)) for dt in dts]
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.axvspan(-50, 50, color='tab:red', alpha=0.08, label='jitter window 10 Hz (+-50 ms)')
+    ax.axvspan(-10, 10, color='tab:green', alpha=0.2, label='jitter window 50 Hz (+-10 ms)')
+    ax.plot(dts * 1000, np.array(errs, dtype=float) * 100, color='k', lw=2, label='landing error')
+    for f, c in ((-ctx['sens']['speed_error'], 'tab:blue'), (ctx['sens']['speed_error'], 'tab:orange')):
+        m = miss(ctx, d['release'], d['qd'], 1 + f)
+        if m is not None:
+            ax.axhline(m * 100, color=c, ls=':', label=f'release speed {f:+.0%}')
+    ax.axhline(0, color='k', lw=0.5)
+    ax.set_xlabel('gripper opens late (+) / early (-) [ms]')
+    ax.set_ylabel('landing error along the throw [cm]')
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    ax.set_title(title, fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f'Plot: {os.path.relpath(path)}')
+
+
+def plot_sweep(rows, path, title):
+    plt = _plt()
+    if plt is None:
+        return
+    ok = [(a, d) for a, d in rows if d is not None]
+    if not ok:
+        return
+    ang = [a for a, _ in ok]
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.plot(ang, [d['sens']['spread'][50] * 100 for _, d in ok], 'o-', color='tab:red',
+            label='spread, jitter +-50 ms (10 Hz)')
+    ax.plot(ang, [d['sens']['spread'][25] * 100 for _, d in ok], 'o-', color='tab:orange',
+            label='spread, jitter +-25 ms (20 Hz)')
+    ax.plot(ang, [d['sens']['spread'][10] * 100 for _, d in ok], 'o-', color='tab:green',
+            label='spread, jitter +-10 ms (50 Hz)')
+    ax.plot(ang, [d['sens']['speed_spread'] * 100 for _, d in ok], 's--', color='tab:blue',
+            label='spread, release speed +-5 %')
+    first = True
+    for a, d in rows:
+        if d is None:
+            ax.axvspan(a - 1, a + 1, color='0.85', label='no feasible design' if first else None)
+            first = False
+    ax.set_xlabel('release angle [deg]')
+    ax.set_ylabel('landing spread [cm]')
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    ax.set_title(title, fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f'Plot: {os.path.relpath(path)}')
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -628,39 +982,47 @@ def make_context(cfg, config_dir):
     ref_file, ref = load_params(ref_path)
     tool = cfg.get('tool', {})
     arm = Arm(float(tool.get('tcp_offset', 0.157)), tool.get('kinematics_file'))
-    q_ref = np.array(ref['poses']['pick'], dtype=float)
-    plane = Plane(arm, q_ref)
+    q_pick = np.array(ref['poses']['pick'], dtype=float)
+    plane = Plane(arm, q_pick)
     distance, height = float(cfg['target']['distance']), float(cfg['target']['height'])
     if distance <= abs(plane.e):
         raise SystemExit(f'target distance {distance} m must be larger than the plane offset {abs(plane.e):.3f} m')
     limits = dict(cfg['limits'])
     limits['joint_velocity'] = [float(x) for x in limits['joint_velocity']]
-    return {
-        'arm': arm, 'plane': plane, 'q_ref': q_ref, 'reference': ref, 'reference_file': ref_file,
-        'reference_path': ref_path, 'distance': distance, 'height': height,
+    limits.setdefault('node_max_joint_velocity', max(limits['joint_velocity']))
+    sens = {'timing_ms': [10, 25, 50], 'speed_error': 0.05, 'jitter_ms': 50}
+    sens.update(cfg.get('sensitivity', {}))
+    ctx = {
+        'arm': arm, 'plane': plane, 'q_ref': q_pick.copy(), 'q_ref_original': q_pick, 'reference': ref,
+        'reference_file': ref_file, 'reference_path': ref_path, 'distance': distance, 'height': height,
         's_target': math.sqrt(distance ** 2 - plane.e ** 2),
         'alpha': math.radians(float(cfg['release']['angle_deg'])), 'limits': limits,
         'min_flight': float(cfg['release'].get('min_flight_distance', 0.0)),
-        'mode': cfg['search']['velocity_mode'],
+        'mode': cfg['search']['velocity_mode'], 'branch': cfg['search'].get('elbow_branch', 'any'),
+        'objective': cfg['search'].get('objective', 'spread'), 'sens': sens,
+        'vt_ratio': tuple(float(k) for k in cfg.get('swing', {}).get('vt_ratio', (2.0, 2.0))),
         'latency': max(float(cfg.get('gripper_latency', 0.0)), float(ref.get('gripper', {}).get('latency', 0.0))),
     }
+    if not all(1.5 <= k <= 3.0 for k in ctx['vt_ratio']):
+        raise SystemExit('swing.vt_ratio must lie in [1.5, 3] (throw_node overshoot / peak-speed rule)')
+    pick, raised, note = choose_pick(ctx, ctx['branch'], cfg.get('pick', {}).get('raise', [0.0, 0.6, 0.02]))
+    if pick is None:
+        raise SystemExit(f'elbow branch {ctx["branch"]}: {note}')
+    ctx.update(q_ref=pick, pick_raise=raised, pick_note=note,
+               pick_changed=bool(np.max(np.abs(pick - q_pick)) > 1e-9))
+    return ctx
 
 
 def load_config(args):
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
-    if args.distance is not None:
-        cfg['target']['distance'] = args.distance
-    if args.height is not None:
-        cfg['target']['height'] = args.height
-    if args.angle is not None:
-        cfg['release']['angle_deg'] = args.angle
-    if args.release_pose is not None:
-        cfg['release']['pose'] = args.release_pose
-    if args.min_flight is not None:
-        cfg['release']['min_flight_distance'] = args.min_flight
-    if args.mode is not None:
-        cfg['search']['velocity_mode'] = args.mode
+    simple = {('target', 'distance'): args.distance, ('target', 'height'): args.height,
+              ('release', 'angle_deg'): args.angle, ('release', 'pose'): args.release_pose,
+              ('release', 'min_flight_distance'): args.min_flight, ('search', 'velocity_mode'): args.mode,
+              ('search', 'elbow_branch'): args.branch, ('search', 'objective'): args.objective}
+    for (section, key), value in simple.items():
+        if value is not None:
+            cfg.setdefault(section, {})[key] = value
     if args.tcp_offset is not None:
         cfg.setdefault('tool', {})['tcp_offset'] = args.tcp_offset
     if args.kinematics is not None:
@@ -671,6 +1033,8 @@ def load_config(args):
         cfg['limits']['swing_time'] = [args.swing_time, args.swing_time]
     if args.follow_time is not None:
         cfg['limits']['follow_time'] = [args.follow_time, args.follow_time]
+    if args.vt_ratio is not None:
+        cfg.setdefault('swing', {})['vt_ratio'] = args.vt_ratio
     return cfg
 
 
@@ -699,15 +1063,20 @@ def main(argv=None):
     ap.add_argument('--distance', type=float, help='m, horizontal distance base axis -> target')
     ap.add_argument('--height', type=float, help='m, target height in the base frame')
     ap.add_argument('--angle', type=float, help='deg, release direction above horizontal')
+    ap.add_argument('--sweep', action='store_true', help='also search the release angle (sweep.angle_deg)')
     ap.add_argument('--min-flight', type=float, help='m, minimum horizontal flight distance of the ball')
     ap.add_argument('--release-pose', type=float, nargs=6, metavar='Q', help='fixed release pose (no search)')
+    ap.add_argument('--branch', choices=['positive', 'negative', 'any'], help='elbow branch (pick and throw)')
+    ap.add_argument('--objective', choices=['spread', 'usage'], help='how to rank designs')
     ap.add_argument('--mode', choices=['minmax', 'lift_elbow', 'pinv'], help='joint velocity choice')
+    ap.add_argument('--vt-ratio', type=float, nargs=2, metavar=('SWING', 'FOLLOW'),
+                    help='v*T/distance of the swing and follow splines, each in [1.5, 3] (default 2 2)')
     ap.add_argument('--tcp-offset', type=float, help='m, ball point along tool0 z')
     ap.add_argument('--kinematics', help='calibration YAML of THIS robot (ur_calibration output)')
     ap.add_argument('--reference', help='throw_node params file to start from (default from the config)')
     ap.add_argument('--swing-time', type=float, help='s, fix windup -> release time')
     ap.add_argument('--follow-time', type=float, help='s, fix release -> follow time')
-    ap.add_argument('--plot', default='design_throw.png', help='plot file (default design_throw.png)')
+    ap.add_argument('--docs', default=DEFAULT_DOCS, help='folder for the plots (default: docs/ of the package)')
     ap.add_argument('--no-plot', action='store_true')
     ap.add_argument('--out-yaml', help='also write a COMPLETE throw_node params file with this design')
     ap.add_argument('--evaluate', metavar='PARAMS', help='only predict where an existing params file throws')
@@ -723,13 +1092,15 @@ def main(argv=None):
 
     target_xyz = plane.to_base(ctx['s_target'], ctx['height'])
     print(f"Kinematics: {ctx['arm'].source}; ball point {ctx['arm'].tcp_offset} m from tool0")
-    print(f"Throwing plane from the pick pose of {ctx['reference_path']}: offset {plane.e:+.3f} m from the base "
-          f"axis; target {ctx['distance']:.2f} m from the base axis = s {ctx['s_target']:.3f} m in the plane, "
-          f"base frame xyz ({target_xyz[0]:+.3f}, {target_xyz[1]:+.3f}, {target_xyz[2]:+.3f}) m")
-    print(f"Release angle {cfg['release']['angle_deg']} deg, min flight {ctx['min_flight']} m, "
-          f"velocity mode {ctx['mode']}, "
-          f"gripper latency {ctx['latency']} s\n")
+    print(f"Throwing plane from the pick pose of {os.path.relpath(ctx['reference_path'])}: offset {plane.e:+.3f} m "
+          f"from the base axis; target {ctx['distance']:.2f} m from the base axis = s {ctx['s_target']:.3f} m in "
+          f"the plane, base frame xyz ({target_xyz[0]:+.3f}, {target_xyz[1]:+.3f}, {target_xyz[2]:+.3f}) m")
+    print(f"Elbow branch {ctx['branch']} (pick: {ctx['pick_note']}), min flight {ctx['min_flight']} m, velocity "
+          f"mode {ctx['mode']}, swing profile vt_ratio {ctx['vt_ratio']}, gripper latency {ctx['latency']} s, "
+          f"ranking by {ctx['objective']}"
+          + (f" (jitter +-{ctx['sens']['jitter_ms']} ms)" if ctx['objective'] == 'spread' else '') + '\n')
 
+    rows = None
     if cfg['release'].get('pose') is not None:
         d = evaluate_release(ctx, np.array(cfg['release']['pose'], dtype=float))
         if not d['problem']:
@@ -741,38 +1112,51 @@ def main(argv=None):
                     f"{JOINTS[k].replace('_joint', '')} {d['qd'][k]:+.2f} rad/s "
                     f"({abs(d['qd'][k]) / ctx['limits']['joint_velocity'][k]:.0%} of limit)" for k in PLANAR))
             return 1
-        designs = [d]
+    elif args.sweep:
+        print('Angle sweep (best design per angle, ranked by ' + ctx['objective'] + '):')
+        rows = sweep_angles(ctx, cfg)
+        ok = [(a, x) for a, x in rows if x is not None]
+        if not ok:
+            print('NO FEASIBLE DESIGN at any angle.')
+            return 1
+        best_angle, d = min(ok, key=lambda r: r[1]['score'])
+        ctx['alpha'] = math.radians(best_angle)
+        print(f'\nBest angle for jitter +-{ctx["sens"]["jitter_ms"]} ms: {best_angle:.1f} deg\n')
     else:
         designs, tried, rejected = search(ctx, cfg)
-        print(f'Searched {tried} release poses (shoulder_lift x elbow).')
+        print(f'Searched {tried} release poses (shoulder_lift x elbow, elbow branch {ctx["branch"]}).')
         if not designs:
             print('NO FEASIBLE DESIGN. Most common reasons:')
             for why, n in sorted(rejected.items(), key=lambda x: -x[1])[:6]:
                 print(f'  {n:6d}  {why}')
             return 1
-        print('Best designs (lowest peak use of the joint speed limits first):')
+        print(f'Best designs (ranked by {ctx["objective"]}):')
         for i, o in enumerate(designs):
             print(f"  {i + 1}. release lift {o['release'][1]:+.2f} elbow {o['release'][2]:+.2f}: "
                   f"{o['speed']:.2f} m/s, peak {o['usage']:.0%} of limit, swing {o['T']:.2f} s, "
-                  f"follow {o['Tf']:.2f} s")
+                  f"follow {o['Tf']:.2f} s, score {o['score'] * (100 if ctx['objective'] == 'spread' else 1):.2f}")
         print()
+        d = designs[0]
 
-    d = designs[0]
     report(ctx, d)
     landed = miss(ctx, d['release'], d['qd'])
     print(f'Consistency check: simulated release lands {landed * 1000:+.1f} mm from the target\n')
-    print('Paste into config/throw_lab.yaml (under ros__parameters, replacing those sections):')
+    print('Block for a throw_node params file (under ros__parameters, replacing those sections):')
     print(yaml_block(ctx, d))
     if args.out_yaml:
-        with open(args.out_yaml, 'w') as f:
-            f.write('# Generated by tools/design_throw.py from ' + ctx['reference_path'] + '\n')
-            f.write('# Check it: check_throw with this file, then the simulation, then the real robot slowly.\n')
-            yaml.dump(params_file(ctx, d), f, Dumper=_ParamsDumper, sort_keys=False, default_flow_style=False)
-        print(f'\nWrote {os.path.abspath(args.out_yaml)}')
+        write_params(ctx, d, args.out_yaml)
     if not args.no_plot:
-        plot(ctx, designs, args.plot,
-             f"Target {ctx['distance']} m / {ctx['height']} m, release {math.degrees(ctx['alpha']):.0f} deg, "
-             f"{d['speed']:.2f} m/s; swing {d['T']:.2f} s, follow {d['Tf']:.2f} s")
+        os.makedirs(args.docs, exist_ok=True)
+        tag = f"{ctx['branch']}_{math.degrees(d['alpha']):.0f}deg"
+        title = (f"Target {ctx['distance']} m / {ctx['height']} m, elbow {ctx['branch']}, release "
+                 f"{math.degrees(d['alpha']):.1f} deg at {d['speed']:.2f} m/s\nswing {d['T']:.2f} s, "
+                 f"follow {d['Tf']:.2f} s, vt_ratio {d['vt_ratio'][0]}/{d['vt_ratio'][1]}")
+        plot_design(ctx, d, os.path.join(args.docs, f'throw_design_{tag}.png'), title)
+        plot_sensitivity(ctx, d, os.path.join(args.docs, f'throw_timing_{tag}.png'), title)
+        if rows:
+            plot_sweep(rows, os.path.join(args.docs, f'throw_angle_sweep_{ctx["branch"]}.png'),
+                       f"Landing spread vs release angle (best design per angle)\ntarget {ctx['distance']} m, "
+                       f"elbow {ctx['branch']}, vt_ratio {ctx['vt_ratio'][0]}/{ctx['vt_ratio'][1]}")
     return 0
 
 

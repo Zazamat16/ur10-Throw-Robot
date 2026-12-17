@@ -5,4 +5,3 @@ log/
 # Python bytecode
 __pycache__/
 *.pyc
-design_throw.png

@@ -20,11 +20,13 @@ PICK = np.array([4.45, -1.186, 2.13, -2.39, 4.71, 3.0892328])
 
 
 def context(**changes):
-    """Design context from config/design_throw.yaml with a coarse search grid (fast tests)."""
+    """Design context from config/design_throw.yaml with a smaller search grid (fast tests). The feasible region
+    of the no-flip (elbow-down) designs is narrow (a few 0.05 rad grid cells), so the grid keeps the 0.05 step
+    but only covers lift -1.5..0 and elbow -3.1..0 (elbow +0..3.1 for the elbow-up tests)."""
     with open(CONFIG) as f:
         cfg = yaml.safe_load(f)
-    cfg['search']['shoulder_lift'] = [-3.1, 0.0, 0.1]
-    cfg['search']['elbow'] = [-3.1, 3.1, 0.1]
+    cfg['search']['shoulder_lift'] = [-1.5, 0.0, 0.05]
+    cfg['search']['elbow'] = [-3.1, 3.1, 0.05]
     for path, value in changes.items():
         section, key = path.split('.')
         cfg[section][key] = value
@@ -166,18 +168,133 @@ def test_params_file_is_a_complete_throw_node_config():
     assert set(p['swing']['release_velocity']) == {dt.JOINTS[k] for k in dt.PLANAR}
     assert all(isinstance(t, float) for t in p['timing'].values())     # throw_node refuses ints
     assert p['arm']['allow_real_robot'] is False                        # interlock untouched
-    # transfer moves slow enough for the reference speed limit (1.5 * distance / time)
-    vmax = p['arm']['max_joint_velocity']
-    assert 1.5 * np.max(np.abs(np.subtract(p['poses']['windup'], p['poses']['pick']))) / p['timing']['to_windup'] \
-        <= vmax + 1e-9
+    assert p['arm']['max_joint_velocity'] == ctx['limits']['node_max_joint_velocity'] == 1.9   # fast config
+    assert np.max(np.abs(d['qd'])) <= 1.9
+    assert p['gripper']['latency'] == ctx['latency']
+    assert p['poses']['pick'] == pytest.approx(ctx['q_ref'], abs=1e-4)  # pick in the throw's elbow branch
+    assert p['poses']['pick'][dt.ELBOW] < 0 and p['poses']['release'][dt.ELBOW] < 0     # no elbow flip
+    # transfer moves slow enough for the REFERENCE speed limit (throw_lab.yaml: 1.0; 1.5 * distance / time)
+    vmax = ctx['reference']['arm']['max_joint_velocity']
+    for a, b, t in (('pick', 'windup', 'to_windup'), ('follow', 'pick', 'to_pick')):
+        assert 1.5 * np.max(np.abs(np.subtract(p['poses'][b], p['poses'][a]))) / p['timing'][t] <= vmax + 1e-9
 
 
 def test_elbow_up_cannot_throw_a_metre_to_the_target():
     # Documented design result (2026-12-17): keeping the pick's elbow-up configuration, a 1 m flight to the
     # 1.5 m target is not possible within the joint speed limits; 0.6 m is.
-    ctx, cfg = context(**{'release.min_flight_distance': 1.0})
-    cfg['search']['elbow'] = [0.0, 3.1, 0.1]
+    # (with the hardware speed limits, not the 1.9 rad/s node limit of the fast config)
+    full = {'search.elbow_branch': 'positive', 'limits.node_max_joint_velocity': 3.142}
+    ctx, cfg = context(**{'release.min_flight_distance': 1.0, **full})
+    cfg['search']['shoulder_lift'] = [-3.1, 0.0, 0.1]
+    assert not ctx['pick_changed']                                      # current pick is elbow-up already
     assert dt.search(ctx, cfg)[0] == []
-    ctx, cfg = context(**{'release.min_flight_distance': 0.6})
-    cfg['search']['elbow'] = [0.0, 3.1, 0.1]
-    assert dt.search(ctx, cfg)[0]
+    ctx, cfg = context(**{'release.min_flight_distance': 0.6, **full})
+    cfg['search']['shoulder_lift'] = [-3.1, 0.0, 0.1]
+    designs = dt.search(ctx, cfg)[0]
+    assert designs and all(d['release'][dt.ELBOW] > 0 for d in designs)
+
+
+def test_pick_in_the_other_elbow_branch_keeps_ball_point_and_gripper_orientation():
+    arm = dt.Arm(0.157)
+    plane = dt.Plane(arm, PICK)
+    s, z = plane.sz(arm.tcp(PICK))
+    for dz in (0.0, 0.2, 0.4):
+        q = dt.planar_ik(arm, plane, PICK, (s, z + dz), 'negative')
+        assert q is not None and q[dt.ELBOW] < 0
+        assert plane.sz(arm.tcp(q)) == pytest.approx((s, z + dz), abs=1e-6)
+        assert math.remainder(q[1] + q[2] + q[3] - PICK[1] - PICK[2] - PICK[3], 2 * math.pi) == \
+            pytest.approx(0.0, abs=1e-9)                                # same gripper orientation in the plane
+        for k in (0, 4, 5):
+            assert q[k] == PICK[k]
+    assert dt.planar_ik(arm, plane, PICK, (s + 3.0, z), 'negative') is None     # out of reach
+
+
+def test_elbow_down_pick_needs_a_stand():
+    # Documented result (2026-12-17): at the current ball position the elbow-down arm would put its elbow below
+    # the table; the tool raises the ball (stand) until it is clear: 0.40 m with min_height 0.10 m.
+    ctx, _ = context()
+    assert ctx['branch'] == 'negative' and ctx['pick_changed']
+    assert ctx['pick_raise'] == pytest.approx(0.40, abs=0.021)
+    assert dt.pose_problem(ctx, ctx['q_ref'], no_height=('tcp',)) is None
+
+
+@pytest.mark.parametrize('k_w,k_f', [(1.5, 2.0), (2.0, 2.0), (3.0, 1.5), (1.5, 3.0)])
+def test_state_at_follows_throw_node_splines_for_any_vt_ratio(k_w, k_f):
+    throw_node = pytest.importorskip('throw_robot.throw_node')
+    v, T, Tf, r = 1.3, 0.6, 0.8, 0.2
+    d = {'release': np.full(6, r), 'qd': np.full(6, v), 'T': T, 'Tf': Tf, 'vt_ratio': (k_w, k_f)}
+    w, f = r - v * T / k_w, r + v * Tf / k_f
+    for frac in np.linspace(0.0, 1.0, 11):                              # compare with throw_node's own cubic
+        q, _ = dt.state_at(d, -T + frac * T)
+        # Hermite basis; the windup velocity is 0, so its basis function (h10) drops out
+        h00 = 2 * frac ** 3 - 3 * frac ** 2 + 1
+        h01 = -2 * frac ** 3 + 3 * frac ** 2
+        h11 = frac ** 3 - frac ** 2
+        assert q[0] == pytest.approx(h00 * w + h01 * r + h11 * T * v, abs=1e-12)
+    assert dt.state_at(d, Tf)[0][0] == pytest.approx(f) and dt.state_at(d, Tf)[1][0] == pytest.approx(0.0)
+    lo, hi, vmax = throw_node.cubic(w, 0.0, r, v, T)                    # no overshoot (k <= 3)
+    assert lo >= w - 1e-9 and hi <= r + 1e-9
+    if k_w >= 1.5:                                                      # speed peaks at the release
+        assert vmax == pytest.approx(v, rel=1e-3)
+
+
+def test_max_range_angle_has_zero_angle_sensitivity():
+    for v, H in ((2.5, 0.0), (2.8, 1.0), (2.0, 1.4)):
+        a = dt.max_range_angle(v, H)
+
+        def rng(al):
+            return dt.landing(0.0, H, v * math.cos(al), v * math.sin(al), 0.0)[0]
+        assert (rng(a + 1e-5) - rng(a - 1e-5)) / 2e-5 == pytest.approx(0.0, abs=1e-6)
+        assert rng(a) > max(rng(a - 0.1), rng(a + 0.1))
+    assert dt.max_range_angle(3.0, 0.0) == pytest.approx(math.pi / 4)
+
+
+def test_timing_slope_matches_the_first_order_formula():
+    # dR/d(dt) = dR/d(velocity) . (a_tcp + g e_z), the formula explained in section 7 of the tool
+    ctx, cfg = context()
+    d = dt.search(ctx, cfg)[0][0]
+    s = dt.sensitivity(ctx, d)
+    s0, z0 = d['s0'], d['z0']
+    v0 = np.array(dt.ball_from(ctx, *dt.state_at(d, 0.0))[2:])
+
+    def rng(vel):
+        return dt.landing(s0, z0, vel[0], vel[1], ctx['height'])[0]
+    grad = np.array([(rng(v0 + h) - rng(v0 - h)) / 2e-6 for h in (np.array([1e-6, 0]), np.array([0, 1e-6]))])
+    for side, sign in (('early', -1), ('late', 1)):
+        acc = (np.array(dt.ball_from(ctx, *dt.state_at(d, sign * 1e-5))[2:]) - v0) / (sign * 1e-5)
+        assert s['slope'][side] == pytest.approx(grad @ (acc + [0.0, dt.G]), rel=0.02)
+    # spread grows with the window, and the window [-J, J] contains both single-sided errors
+    assert 0 < s['spread'][10] < s['spread'][25] < s['spread'][50]
+    assert s['spread'][50] >= abs(s['timing'][50] - s['timing'][-50]) - 1e-9
+    assert s['speed'][-0.05] < 0 < s['speed'][0.05]
+
+
+def test_flatter_release_is_less_sensitive_to_gripper_jitter():
+    # Documented result (2026-12-17): for the 1.5 m target the landing spread for +-50 ms grows with the
+    # release angle (speed term g sin(alpha) + arm acceleration, see section 7)
+    spreads = []
+    for ang in (20.0, 30.0):
+        ctx, cfg = context(**{'release.angle_deg': ang})
+        d = dt.search(ctx, cfg)[0][0]
+        spreads.append(dt.spread(ctx, d, 0.05))
+    assert spreads[0] < spreads[1]
+
+
+def test_node_trigger_offset():
+    # constant speed through the release -> throw_node's compensation is exact; accelerating swing -> late
+    ctx, _ = context()
+    ctx['latency'] = 0.25
+    d = {'release': np.zeros(6), 'qd': np.array([0, 0.4, 1.8, 1.8, 0, 0]), 'T': 1.1, 'Tf': 1.0,
+         'vt_ratio': (2.0, 2.0)}
+    off = dt.node_trigger_offset(ctx, d)
+    # constant acceleration a = v / T from v0 at the send time: v0 t + a t^2 / 2 = v0 L  (analytic)
+    a, v = 0.4 / 1.1, 0.4
+    t_send = -0.25 + off                    # relative to the release
+    v0 = v + a * t_send
+    assert v0 * (-t_send) + a * t_send ** 2 / 2 == pytest.approx(v0 * 0.25, abs=1e-9)
+    # mock 2026-12-17 (20 deg design): throw_node RELEASE ERROR +28.78 ms = this + ~0.7 ms Python timer delay
+    assert off == pytest.approx(0.0281, abs=0.0005)
+    d['qd'] = -d['qd']                                      # other swing direction: same offset
+    assert dt.node_trigger_offset(ctx, d) == pytest.approx(off, abs=1e-9)
+    ctx['latency'] = 0.0
+    assert dt.node_trigger_offset(ctx, d) == 0.0
