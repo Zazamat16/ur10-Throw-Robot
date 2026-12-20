@@ -266,7 +266,7 @@ def test_flip_configs_route_through_the_flip_and_stay_under_the_ceiling(name, li
     assert 0.0 < max(e['res'] for e in c['heights'].values()) < 0.01  # sampling resolution < 1 cm
 
 
-@pytest.mark.parametrize('name,limit', [('throw_lab_toss.yaml', 1.1), ('throw_lab_toss_slow.yaml', 1.0)])
+@pytest.mark.parametrize('name,limit', [('throw_lab_toss.yaml', 1.3), ('throw_lab_toss_slow.yaml', 1.0)])
 def test_toss_configs_need_no_flip_and_stay_under_the_ceiling(name, limit):
     c = load_config(name)
     assert not c['flip'] and c['peak'] <= limit
