@@ -82,7 +82,13 @@ def main():
         print(f"  {what:26s} highest {e['high']:.3f} m ({LABEL[e['high_part']]:13s} {e['high_at']:4.0%})   "
               f"lowest forearm..ball {e['low']:+.3f} m ({LABEL[e['low_part']]})")
     print(f'\nSwing peak speed {node.swing_peak:.2f} rad/s (limit arm.max_joint_velocity {node.max_vel}), '
+          f'acceleration {node.swing_peak_acc:.2f} rad/s^2 (limit arm.max_joint_acceleration {node.max_acc}), '
           f'release trigger: {node.trigger_mode}, gripper.latency {node.latency} s, cycles {node.cycles}')
+    d = node.design_swing
+    print(f'Tuning knobs: swing.speed_scale {node.speed_scale} (swing {d["swing"]:.4g} -> '
+          f'{node.timing["swing"]:.4g} s, '
+          f'follow {d["follow"]:.4g} -> {node.timing["follow"]:.4g} s, same path), gripper.latency {node.latency} s; '
+          f'trial log: {node.trials_file or "off"}')
 
     # ---- live, read-only checks
     print('\nLive checks (read-only):')

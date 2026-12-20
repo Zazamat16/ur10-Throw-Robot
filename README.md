@@ -29,6 +29,8 @@ The drivers are existing packages (UR driver, Hand-E driver). This package only 
 | `test/test_arm_geometry.py` | Tests of the 3D envelope: kinematics against the designer, sampling bound, ball and housings |
 | `test/test_gripper_latency_tool.py` | Tests of the latency tool's statistics, histogram, CSV files and comparison |
 | `docs/` | Plots made by the designer (for the report) |
+| `tools/tune_throw.py` | Offline tuning helper (no ROS): predicts where the ball lands for given knobs, fills in measured landings in the trial log, fits the real gripper delay and proposes the next knob values |
+| `throw_robot/tuning.py` | Trial log (CSV) + small helpers shared by `throw_node` and `tune_throw.py` |
 | `tools/measure_gripper_latency.py` | Measures the gripper delay from command to finger motion (simulation and real gripper): statistics, histogram, CSV per run, comparison of runs |
 
 ## Build
@@ -353,6 +355,50 @@ ros2 run throw_robot throw_node --ros-args --params-file \
 - **Mock run 2026-12-17** (lab start pose): both files check_throw READY, full cycle exit 0. RELEASE ERROR +0.60 ms (slow) / +2.71 ms (fast), trigger joint shoulder_lift. Recorded through the 3D envelope: highest point 1.535 m, pan 4.4500 the whole cycle, elbow +0.34 to +2.13 (never flips).
 
 The model ignores air drag and assumes the robot follows the trajectory exactly. The only obstacles it knows are the base plane, the ceiling limit, the pan range, a wall behind the robot and the upper arm, not the real cell. A design still goes through `check_throw`, then the simulation, then a slow real run.
+
+## Tuning a throw on the robot
+Two knobs, set on the command line (no file editing, no rebuild):
+
+| Knob | What it does | Default |
+|---|---|---|
+| `swing.speed_scale` | The SAME swing path, k times faster: release velocities × k, swing and follow times ÷ k. The windup, release and follow poses don't move, so the heights don't change either. | 1.0 (as in the file) |
+| `gripper.latency` | How early "open" is sent before the arm reaches the release pose. Should equal the real gripper delay. | from the file |
+
+```bash
+ros2 run throw_robot check_throw --ros-args --params-file ~/ros2_ws/src/throw_robot/config/throw_lab_toss.yaml \
+  -p arm.allow_real_robot:=true -p swing.speed_scale:=1.01 -p gripper.latency:=0.15
+ros2 run throw_robot throw_node --ros-args --params-file ~/ros2_ws/src/throw_robot/config/throw_lab_toss.yaml \
+  -p arm.allow_real_robot:=true -p swing.speed_scale:=1.01 -p gripper.latency:=0.15 -p cycles:=1
+```
+
+- **Limits:** `check_throw` and throw_node refuse a `speed_scale` that breaks a limit, and say the largest value that fits. Joint speed grows with k (`arm.max_joint_velocity`); acceleration grows with k² (`arm.max_joint_acceleration`, default 5.0 rad/s²). The 5.0 is our own conservative value, not a UR limit, and raising it is a decision for the lab supervisor. `speed_scale` must lie in [0.3, 1.5] (typo guard).
+- **`throw_lab_toss.yaml` has almost no speed headroom:** its follow already brakes at 4.84 rad/s², so at most `speed_scale` 1.016 fits the default limit. More speed needs a higher acceleration limit or a redesign with a longer follow.
+- **Trial log:** after every swing, throw_node appends one row to `~/throw_trials/trials.csv` (`log.trials_file`, `''` = off). The row holds the time, sim/real, params file, knobs, measured slider, RELEASE ERROR, swing times, poses and velocities. You add where the ball landed.
+
+**Workflow in the lab** (from `~/ros2_ws/src/throw_robot`):
+```bash
+# after each throw: horizontal distance from the robot's BASE AXIS to where the ball first touches, in metres
+python3 tools/tune_throw.py land 1.42                  # fills the last trial; --note "slipped" for odd throws
+python3 tools/tune_throw.py show                       # all trials: knobs, model, measured
+python3 tools/tune_throw.py suggest                    # fit real gripper delay (+ bias) -> next knob values
+```
+- **What `suggest` fits** from the real throws: the gripper's real delay D and a landing bias b (air drag, slip, calibration). Then it proposes `gripper.latency` = D, so the gripper opens on time (the furthest and least jitter-sensitive point), and the `speed_scale` that hits the target inside the limits.
+- **How many throws it needs:** throws at one setting can't separate D from b, and early and late opening both throw short. `fit` and `suggest` then say "AMBIGUOUS / NOT SURE YET" and name the latency to try next. Plan 2–3 throws at each of 2–3 latency values.
+- **Only real throws count:** trials from the simulation are ignored unless you pass `--include-sim`.
+
+**Offline, before the lab** (same model as `design_throw.py`):
+```bash
+python3 tools/tune_throw.py predict --scale 1.01 --latency 0.15 --gripper-delay 0.10   # one case + jitter
+python3 tools/tune_throw.py table --scales 0.95 1 1.016 --latencies 0.1 0.15 0.2 0.25 --gripper-delay 0.15
+```
+The same functions work from Python: `import tune_throw as tt; tt.predict(...)`, `tt.table(...)`, `tt.land(...)`, `tt.suggest(...)`.
+
+**Tested in the mock (2026-12-20):**
+- `check_throw`: `speed_scale` 0.95 → READY, knobs printed; 1.05 → NOT READY ("acceleration 5.34 > 5.0, at most 1.016 fits").
+- throw_node, 2 cycles at 0.95 / latency 0.2: exit 0, RELEASE ERROR +3.9 / +2.4 ms, 2 rows logged.
+- throw_node at 1.016: exit 0, +0.66 ms.
+- `land` / `show` / `fit` / `suggest` on that log.
+- **Rollback:** the version before these knobs is the git tag `pre-tuning-knobs` (`git checkout pre-tuning-knobs`).
 
 ## Release timing
 `release.trigger` in the YAML files chooses how the node decides when to open the gripper:

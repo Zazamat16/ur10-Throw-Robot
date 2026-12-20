@@ -6,13 +6,19 @@ Everything configurable comes from ROS parameters (see config/throw_sim.yaml, co
 Cycle:  open -> wait -> close (grasp check) -> windup -> swing (release mid-swing) -> back to pick
 Release trigger (release.trigger): 'joint_states' (default, ~500 Hz + one-shot timer at the predicted
 crossing) or 'feedback' (old: FollowJointTrajectory feedback, 20 Hz).
+Tuning knobs (command line, no file editing): swing.speed_scale (same path, k times faster: release velocities
+x k, swing + follow times / k) and gripper.latency (when "open" is sent). Every finished swing is appended to
+log.trials_file (CSV, tools/tune_throw.py reads it; you add where the ball landed).
 Cell limits (safety.*): every point of arm + Hand-E + ball stays below safety.max_height along EVERY move
 (interpolated, arm_geometry.py), shoulder_pan stays inside safety.pan_range; checked before anything moves.
 Any rejected goal / failed action raises Abort: the node stops and leaves the robot where it is.
 """
+import datetime
 import math
+import os
 import re
 import signal
+import sys
 import threading
 import time
 
@@ -33,6 +39,8 @@ from std_msgs.msg import String
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from throw_robot.arm_geometry import (ArmGeometry, hermite_samples, LABEL, line_samples, pan_problem)
+from throw_robot.tuning import (append_trial, cubic_peak_acceleration, DEFAULT_TRIALS, fmt_values,
+                                params_file_from_argv, SPEED_SCALE_RANGE)
 
 JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
           'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
@@ -328,6 +336,10 @@ class ThrowConfig(Node):
             'arm.action', '/scaled_joint_trajectory_controller/follow_joint_trajectory')
         self.joint_states_topic = self.param('arm.joint_states_topic', '/joint_states')
         self.max_vel = self.param('arm.max_joint_velocity', need_float)
+        # Our own conservative swing limit (NOT a UR spec; the designer uses the same 5.0): speed_scale k raises
+        # the swing's accelerations by k^2. Raise it only on purpose (lab supervisor):
+        # -p arm.max_joint_acceleration:=8.0
+        self.max_acc = self.param('arm.max_joint_acceleration', 5.0)
         # Safety interlock: without it, throw_node only moves a SIMULATED arm (see detect_robot)
         self.allow_real = self.param('arm.allow_real_robot', False)
         self.description_topic = self.param('arm.description_topic', '/robot_description')
@@ -338,6 +350,8 @@ class ThrowConfig(Node):
         self.latency = self.param('gripper.latency', 0.0)
         self.gripper_timeout = self.param('gripper.timeout', 5.0)
         self.trigger_mode = self.param('release.trigger', 'joint_states')
+        self.speed_scale = self.param('swing.speed_scale', 1.0)
+        self.trials_file = self.param('log.trials_file', DEFAULT_TRIALS)   # '' = no log
         self.poses = {n: list(self.param(f'poses.{n}', need_list)) for n in POSE_NAMES}
         if self.optional_param('poses.candle', need_list) is not None:
             raise Abort('poses.candle was renamed to poses.flip (and timing.*candle* to *flip*): the vertical '
@@ -359,6 +373,15 @@ class ThrowConfig(Node):
             default = 0.0 if joint == 'wrist_1_joint' else need_float   # wrist_1 is optional
             self.release_vel[JOINTS.index(joint)] = self.param(
                 f'swing.release_velocity.{joint}', default)
+        # TUNING KNOB swing.speed_scale = k: the SAME swing path (same windup / release / follow poses, same spline
+        # shapes), k times faster: velocities x k, times / k. Accelerations grow with k^2 (checked below).
+        self.design_swing = {'release_vel': list(self.release_vel), 'swing': self.timing['swing'],
+                             'follow': self.timing['follow']}
+        if self.speed_scale > 0.0:
+            k = self.speed_scale
+            self.release_vel = [v * k for v in self.release_vel]
+            self.timing['swing'] /= k
+            self.timing['follow'] /= k
 
     # ---------------------------------------------------------------- checks before moving
     def check_move_speed(self, start, target, duration, what):
@@ -414,6 +437,11 @@ class ThrowConfig(Node):
                 errors.append(f'timing.{name} must be > 0 (is {t})')
         if self.latency < 0.0:
             errors.append(f'gripper.latency must be >= 0 (is {self.latency})')
+        lo, hi = SPEED_SCALE_RANGE
+        if not lo <= self.speed_scale <= hi:
+            errors.append(f'swing.speed_scale must be in [{lo}, {hi}] (is {self.speed_scale}; 1.0 = as designed)')
+        if self.max_acc <= 0.0:
+            errors.append(f'arm.max_joint_acceleration must be > 0 (is {self.max_acc})')
         if self.trigger_mode not in TRIGGERS:
             errors.append(f"release.trigger must be one of {TRIGGERS} (is '{self.trigger_mode}')")
         if errors:
@@ -427,14 +455,22 @@ class ThrowConfig(Node):
                               f'= {w[i]}/{r[i]}/{f[i]}')
 
         # Simulate both swing segments exactly like the controller's spline will.
-        self.swing_peak = 0.0
+        self.swing_peak = self.swing_peak_acc = 0.0
         for joint in SWING_JOINTS:
             i, v = JOINTS.index(joint), self.release_vel[JOINTS.index(joint)]
             segments = (('windup->release', w[i], 0.0, r[i], v, t_swing),
                         ('release->follow', r[i], v, f[i], 0.0, t_follow))
             for seg, p0, v0, p1, v1, dur in segments:
                 lo, hi, vmax = cubic(p0, v0, p1, v1, dur)
+                acc = cubic_peak_acceleration(p0, v0, p1, v1, dur)
                 self.swing_peak = max(self.swing_peak, vmax)
+                self.swing_peak_acc = max(self.swing_peak_acc, acc)
+                if acc > self.max_acc:
+                    k = self.speed_scale
+                    errors.append(f'{joint} {seg}: acceleration {acc:.2f} rad/s^2 > arm.max_joint_acceleration '
+                                  f'{self.max_acc}' + (f' (swing.speed_scale {k} multiplies it by {k * k:.2f}: at '
+                                                       f'most {k * math.sqrt(self.max_acc / acc):.3f} fits)'
+                                                       if k != 1.0 else ''))
                 if lo < min(p0, p1) - 1e-3 or hi > max(p0, p1) + 1e-3:
                     errors.append(
                         f'{joint} {seg}: release velocity {v:+.2f} rad/s makes the arm overshoot '
@@ -499,9 +535,11 @@ class ThrowConfig(Node):
             raise Abort('cell limits broken:\n  ' + '\n  '.join(problems)
                         + f'\nHighest point per move (limit {self.max_height} m):\n  ' + table)
         top = max(self.move_heights, key=lambda m: m[1]['high'])
+        scale = '' if self.speed_scale == 1.0 else f' (swing.speed_scale {self.speed_scale})'
         self.log.info(
-            f'Config OK: {self.cycles} cycle(s), swing {t_swing:.2f} s + follow {t_follow:.2f} s, '
+            f'Config OK: {self.cycles} cycle(s), swing {t_swing:.3f} s + follow {t_follow:.3f} s{scale}, '
             f'peak swing speed {self.swing_peak:.2f} rad/s (limit {self.max_vel}), '
+            f'acceleration {self.swing_peak_acc:.2f} rad/s^2 (limit {self.max_acc}), '
             f'release trigger ({self.trigger_mode}) {self.trigger_joint} = {self.trigger:+.4f} rad '
             f'(release pose {r[i]:+.4f}, latency {self.latency} s); highest point {top[1]["high"]:.3f} m '
             f'({LABEL[top[1]["high_part"]]}, {top[0]}) <= safety.max_height {self.max_height} m')
@@ -513,6 +551,7 @@ class ThrowNode(ThrowConfig):
 
         # Sim or real? Checked BEFORE any action client exists, so a refusal can't send anything.
         kind, plugins = detect_robot(self, self.description_topic)
+        self.robot_kind = kind
         self.log.info(f'Robot: {kind.upper()} ({", ".join(plugins) or "no " + self.description_topic})')
         refusal = robot_refusal(kind, plugins, self.allow_real)
         if refusal:
@@ -771,6 +810,7 @@ class ThrowNode(ThrowConfig):
                 st['timer'].cancel()
                 self.rel_node.destroy_timer(st['timer'])
         self.report_release(st, r[i])
+        self.last_swing = st
 
         if st['open_future'] is None:
             raise Abort(f'swing finished but {self.trigger_joint} never reached the open point '
@@ -794,6 +834,7 @@ class ThrowNode(ThrowConfig):
         k = min(range(len(trace)), key=lambda j: abs(trace[j][0] - t_cross))
         speed = abs(trace[k][2]) if trace[k][2] is not None else 0.0
         error = st['t_send'] - (t_cross - self.latency)   # > 0: opened too late
+        st['result'] = {'error': error, 'speed': speed}
         self.log.info(f'RELEASE ERROR ({st["mode"]}): {error * 1000:+.2f} ms = '
                       f'{error * speed * 1000:+.1f} mrad at {speed:.2f} rad/s '
                       f'(arm passed release pose at t={t_cross - st["t0"]:.4f} s)')
@@ -808,7 +849,34 @@ class ThrowNode(ThrowConfig):
         self.close_gripper()
         self.move_route('to_windup')
         self.swing()
+        self.log_trial(n, self.last_swing)
         self.move_route('to_pick')
+
+    def log_trial(self, n, st):
+        """One CSV row per finished swing (log.trials_file). Never stops the throw: a failure is only logged."""
+        if not self.trials_file:
+            return
+        i = JOINTS.index(self.trigger_joint)
+        res = st.get('result', {})
+        planned = abs(self.release_vel[i])
+        slider = st['predictor'].scaling if st['predictor'].scaling is not None else (
+            res['speed'] / planned if res and planned > 0 else '')
+        row = {'time': datetime.datetime.now().isoformat(timespec='seconds'), 'robot': self.robot_kind,
+               'config': os.path.basename(params_file_from_argv(sys.argv)), 'cycle': n,
+               'speed_scale': self.speed_scale, 'latency': self.latency, 'trigger': self.trigger_mode,
+               'slider': f'{slider:.3f}' if slider != '' else '',
+               'release_error_ms': f"{res['error'] * 1000:.2f}" if res else '',
+               'arm_speed_at_release': f"{res['speed']:.4f}" if res else '',
+               'planned_speed_at_release': f'{planned:.4f}',
+               'swing_time': f"{self.timing['swing']:.6g}", 'follow_time': f"{self.timing['follow']:.6g}",
+               'windup': fmt_values(self.poses['windup']), 'release': fmt_values(self.poses['release']),
+               'follow': fmt_values(self.poses['follow']), 'release_velocity': fmt_values(self.release_vel)}
+        try:
+            path = append_trial(self.trials_file, row)
+            self.log.info(f'Trial logged: {path} (add where the ball landed: '
+                          f'python3 tools/tune_throw.py land <metres> --trials {path})')
+        except (OSError, ValueError) as e:
+            self.log.warn(f'trial log NOT written ({e}); the throw itself is not affected')
 
     def run(self):
         self.move_arm('pick', self.timing['to_pick'])

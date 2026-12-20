@@ -12,6 +12,7 @@ throw_node:                    # must match the node name
       # Node refuses any planned move faster than this. Real UR10e limits: base/shoulder 2.09,
       # elbow/wrists 3.14 rad/s -> this sim swing (2.5 rad/s shoulder) is too fast for the real arm!
       max_joint_velocity: 3.0
+      max_joint_acceleration: 15.0   # mock only: its fast swing brakes at 13.3 rad/s^2 (lab files use the default 5.0)
       allow_real_robot: false   # sim speeds: never on the real arm
 
     gripper:
