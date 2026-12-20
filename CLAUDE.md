@@ -563,6 +563,15 @@ Before the first motion (when allowed):
       mock OK; rollback tag pre-tuning-knobs)
 - [ ] Lab: tune the toss with tune_throw (2-3 throws at each of 2-3 latencies, land, suggest); supervisor: raise
       arm.max_joint_acceleration above 5.0 if more speed is needed (toss has only 1.6 % headroom)
+- [ ] PROPOSED 2026-12-20, WAITING for my answers (STL path, units mm/m, placement vs base; OK to install):
+      (a) RViz preview node `throw_preview`: MarkerArray with my STL (pose from a YAML), predicted ball parabola from
+      the release (tune_throw model + knobs), fan for +-50/100 ms early/late, landing points + target; optional
+      arm/ball vs STL clearance with arm_geometry hulls. RViz has NO physics (mock = perfect tracking, no ball).
+      (b) Physics: MuJoCo (pip in venv ~/venvs/mujoco, no sudo, ASK before installing) -> tools/physics_throw.py:
+      UR10e + Hand-E (meshes we use) + ball + STL, replay exact throw_node spline from YAML + knobs, open fingers at
+      send + assumed delay, report release/landing vs tune_throw model, optional viewer/video. Chosen over Newton
+      (beta, GPU-parallel, my Windows PC; can load MJCF later), Gazebo (weak ball/gripper contact, sudo apt),
+      Isaac Sim (needs RTX; laptop = GTX 1650 Ti 4 GB, 12 cores, 15 GB). Can't model the Modbus delay (lab only).
 - [ ] Supervisor: min_flight_distance 0.5 (our rule) + toss at 1.1 rad/s; first real toss with throw_lab_toss_slow.yaml
 - [ ] Supervisor: OK for the flip (no base turn, 1.49 m) and 1.9 rad/s; first real flip run with
       throw_lab_flip_slow.yaml (slider low, no ball), then throw_lab_fast.yaml (throws only at 100 % slider!)
