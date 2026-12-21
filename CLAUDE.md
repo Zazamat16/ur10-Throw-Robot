@@ -659,7 +659,7 @@ Before the first motion (when allowed):
       release velocity -0.1613 -> +0.4615 (windup/follow elbow keep its constant-acceleration shape) = same peak joint
       speed 1.64 / acc 8.18; model x1.3 +8.9 cm (1.749 -> 1.838), release 1.28 m high (was 1.36), ball 3.28 m/s (2.62),
       arrives 5.99 m/s (5.80; 5.2 of it is the fall -> slower arrival needs a LOWER release). Follow pose ball 1.04 m
-      high (was 1.20). Physics replay 1.793 m (model 1.799). Real result: not yet. Revert = git revert this commit.
+      high (was 1.20). Physics replay 1.793 m (model 1.799). REAL: "it is perfect" (me, 2026-12-21) = current working setup.
 - [ ] Lab: tune the toss with tune_throw (2-3 throws at each of 2-3 latencies, land, suggest); supervisor: raise
       arm.max_joint_acceleration above 5.0 if more speed is needed (toss has only 1.6 % headroom)
 - [x] (b) below: MuJoCo physics replay tools/physics_throw.py + venv ~/venvs/mujoco (2026-12-20, 7 tests)
