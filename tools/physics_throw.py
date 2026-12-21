@@ -407,9 +407,9 @@ def load_physics(path=DEFAULT_PHYSICS):
 def throw_context(th, phys, design_config=tt.DESIGN_CONFIG):
     """Kinematic model with the ball where the physics has it (ball.center_offset), same plane/target as
     tune_throw."""
-    base = tt.model(th['pick'], design_config)
+    base = tt.model(th['release'], design_config)
     arm = dt.Arm(float(phys['ball']['center_offset']))
-    return {'arm': arm, 'plane': dt.Plane(arm, th['pick']), 'height': base['height'], 'target': base['target']}
+    return {'arm': arm, 'plane': dt.Plane(arm, th['release']), 'height': base['height'], 'target': base['target']}
 
 
 def build_model(phys, ctx, model_dir=None, verbose=True):

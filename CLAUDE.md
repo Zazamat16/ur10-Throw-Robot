@@ -299,6 +299,10 @@ RESULTS (nominal, 1.5 m target at table height, elbow negative, node limit 1.9 r
   --include-sim. toss x1.15 file: lands 1.582 m on time; jitter -100/-50/+50/+100 ms 1.36/1.48/1.49/1.40 m.
   Mock 2026-12-20 (domain 78): check_throw 0.95 READY, 1.05 NOT READY (accel 5.34 > 5.0, at most 1.016);
   throw_node 0.95/latency 0.2 2 cycles exit 0 (RELEASE ERROR +3.9/+2.4 ms, 2 rows), 1.016 exit 0 (+0.66 ms).
+- THROWING PLANE from the RELEASE pose (since 2026-12-21; tune_throw model()/fit + physics_throw): before it came from
+  the PICK, and fit skipped every trial whose pan differed from the pick pan by > 1e-3 -> after the pendant-taught pick
+  (pan 4.4455, swing 4.45) fit/suggest ignored ALL real throws. test_tune_throw + test_physics_throw use the FROZEN
+  test/data/toss_reference.yaml (= toss.yaml at dfc2ff5), so lab edits of config/throw_lab_toss.yaml break no test.
 - Slider 90 % -> -16 cm: throws only at 100 %. Current throw_lab.yaml (--evaluate): lands 0.92 m from base axis.
 Open decisions (supervisor): max_joint_velocity 1.9; gripper rate
 (model: 50 Hz -> 5 cm instead of 25 cm); measure the real gripper (>= 20 pairs, jitter, 10/25/50 Hz CSVs).

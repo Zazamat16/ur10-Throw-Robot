@@ -28,7 +28,8 @@ import physics_throw as pt  # noqa: E402  (works without mujoco; only simulate()
 pytestmark = pytest.mark.skipif(mujoco is None or shutil.which('xacro') is None,
                                 reason='needs ~/venvs/mujoco/bin/python and a sourced ROS environment (xacro)')
 
-TOSS = os.path.join(os.path.dirname(HERE), 'config', 'throw_lab_toss.yaml')
+# FROZEN copy (test/data): the live config/throw_lab_toss.yaml is tuned in the lab and may change any time
+TOSS = os.path.join(HERE, 'data', 'toss_reference.yaml')
 
 
 @pytest.fixture

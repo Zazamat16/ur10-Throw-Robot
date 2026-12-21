@@ -13,7 +13,8 @@ import tune_throw as tt  # noqa: E402
 from throw_robot.arm_geometry import hermite  # noqa: E402
 from throw_robot.tuning import append_trial, fmt_values  # noqa: E402
 
-TOSS = os.path.join(PKG, 'config', 'throw_lab_toss.yaml')
+# FROZEN copy (test/data): the live config/throw_lab_toss.yaml is tuned in the lab and may change any time
+TOSS = os.path.join(PKG, 'test', 'data', 'toss_reference.yaml')
 
 
 def test_model_equals_the_designer():
@@ -116,3 +117,19 @@ def test_slider_noise_is_not_a_second_knob_setting(tmp_path):
     f = tt.fit(path, TOSS, verbose=False)
     assert not f['fit_bias'] and f['bias'] == 0.0
     assert tt.trial_slider({'slider': '0.984'}) == 1.0 and tt.trial_slider({'slider': '0.5'}) == 0.5
+
+
+def test_pick_with_another_pan_does_not_hide_the_trials(tmp_path):
+    # 2026-12-21: pick taught on the pendant at pan 4.4455, swing stays at 4.45 -> fit skipped EVERY trial
+    # (compared the trials' pan with the PICK) and the model took its throwing plane from the pick
+    path = str(tmp_path / 'trials.csv')
+    write_trials(path, [(1.0, 0.25), (1.0, 0.15), (0.95, 0.20)], delay=0.12, bias=-0.06)
+    text = open(TOSS).read()
+    old_pick = '      pick: [4.45, -1.186, 2.13, -2.39, 4.71, 3.0892328]'
+    assert old_pick in text
+    other = tmp_path / 'other_pick.yaml'
+    other.write_text(text.replace(old_pick, '      pick: [4.4455, -0.7177, 1.3453, -2.3778, 4.7077, 3.0892328]'))
+    assert tt.landing(tt.load_throw(str(other))) == pytest.approx(tt.landing(tt.load_throw(TOSS)), abs=1e-12)
+    f = tt.fit(path, str(other), verbose=False)
+    assert f is not None and f['n'] == 3
+    assert f['delay'] == pytest.approx(0.12, abs=0.002) and f['bias'] == pytest.approx(-0.06, abs=0.002)

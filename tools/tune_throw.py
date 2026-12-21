@@ -123,15 +123,16 @@ def state_at(th, dt_s):
 _MODEL = {}
 
 
-def model(pick, design_config=DESIGN_CONFIG):
-    """Kinematics + throwing plane (from the pick pose) + target, cached per pan / wrist setting."""
-    key = (design_config, tuple(np.round(pick, 6)))
+def model(pose, design_config=DESIGN_CONFIG):
+    """Kinematics + throwing plane (from a SWING pose: since 2026-12-21 the pick may have another pan/wrist_2) +
+    target, cached per pan / wrist setting."""
+    key = (design_config, tuple(np.round(pose, 6)))
     if key not in _MODEL:
         with open(design_config) as f:
             cfg = yaml.safe_load(f)
         tool = cfg.get('tool', {})
         arm = dt.Arm(float(tool.get('tcp_offset', 0.157)), tool.get('kinematics_file'))
-        _MODEL[key] = {'arm': arm, 'plane': dt.Plane(arm, pick), 'height': float(cfg['target']['height']),
+        _MODEL[key] = {'arm': arm, 'plane': dt.Plane(arm, pose), 'height': float(cfg['target']['height']),
                        'target': float(cfg['target']['distance'])}
     return _MODEL[key]
 
@@ -141,7 +142,7 @@ def ball(th, dt_s=0.0):
     st = state_at(th, dt_s)
     if st is None:
         return None
-    m = model(th['pick'])
+    m = model(th['release'])                    # throwing plane = the swing's pan/wrists (not the pick's)
     s0, z0, vs, vz = dt.ball_from(m, st[0], st[1])
     hit = dt.landing(s0, z0, vs, vz, m['height'])
     return {'speed': math.hypot(vs, vz), 'angle': math.degrees(math.atan2(vz, vs)), 'height': z0,
@@ -215,7 +216,7 @@ def predict(config=DEFAULT_CONFIG, speed_scale=1.0, latency=None, gripper_delay=
     lim = swing_limits(th)                                  # limits are checked at 100 % (= throw_node)
     b = ball(run, err)
     rows = [(ms, landing(run, err + ms / 1000.0)) for ms in offsets_ms]
-    target = model(th['pick'])['target']
+    target = model(th['release'])['target']
     res = {'config': th['name'], 'speed_scale': speed_scale, 'latency': th['latency'], 'gripper_delay': delay,
            'opening_error_ms': err * 1000, 'slider': slider, 'ball': b, 'landing': None if b is None else b['landing'],
            'target': target, 'jitter': rows, 'max_extra_scale': max_scale(th), **lim}
@@ -252,7 +253,7 @@ def table(config=DEFAULT_CONFIG, scales=(0.95, 1.0, 1.05), latencies=(0.1, 0.15,
             grid[(k, lat)] = (landing(th, delay - lat), not swing_limits(th)['problems'])
     if verbose:
         print(f"{base['name']}: landing distance [m] from the base axis, real gripper delay {delay} s "
-              f"(target {model(base['pick'])['target']} m; '!' = refused by throw_node)")
+              f"(target {model(base['release'])['target']} m; '!' = refused by throw_node)")
         print('  speed_scale \\ latency ' + ''.join(f'{lat:>9.3f}' for lat in latencies))
         for k in scales:
             cells = ''.join(f"{'-' if x is None else f'{x:.3f}'}{'' if ok else '!':1s}".rjust(9)
@@ -295,7 +296,7 @@ def fit(trials=DEFAULT_TRIALS, config=DEFAULT_CONFIG, include_sim=False, verbose
     for r in read_trials(trials):
         if not r.get('landing_m') or (r['robot'] != 'real' and not include_sim):
             continue
-        if abs(parse_values(r['release'])[0] - template['pick'][0]) > 1e-3:
+        if abs(parse_values(r['release'])[0] - template['release'][0]) > 1e-3:
             continue                                        # other pan = other throwing plane
         th = scaled(throw_from_trial(r, template), trial_slider(r))
         knobs = (round(float(r['speed_scale'] or 1.0) * trial_slider(r), 2), round(float(r['latency']), 3))
@@ -349,7 +350,7 @@ def suggest(config=DEFAULT_CONFIG, trials=DEFAULT_TRIALS, target=None, include_s
     th0 = load_throw(config)
     delay = th0['latency'] if f is None else f['delay']
     bias = 0.0 if f is None else f['bias']
-    target = model(th0['pick'])['target'] if target is None else float(target)
+    target = model(th0['release'])['target'] if target is None else float(target)
     latency = round(delay / 0.005) * 0.005
     base = load_throw(config, 1.0, latency)
     k_max = max_scale(base)
