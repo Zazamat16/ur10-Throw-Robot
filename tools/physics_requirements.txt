@@ -1,0 +1,24 @@
+# Python packages for tools/physics_throw.py (MuJoCo physics replay), pinned to what was tested 2026-12-20.
+# They live in their OWN virtual environment ~/venvs/mujoco, separate from ROS's system Python: nothing to
+# activate, so it cannot interfere with colcon build. Always call the venv's Python by its path.
+#
+# Setup without sudo (Ubuntu 24.04: python3 -m venv has no pip because python3.12-venv is not installed;
+# Miniforge's pip downloads the pip wheel, which then installs itself into the venv):
+#   /usr/bin/python3 -m venv --without-pip ~/venvs/mujoco
+#   mkdir -p /tmp/pipwheel && ~/miniforge3/bin/python -m pip download --no-deps --only-binary=:all: pip -d /tmp/pipwheel
+#   ~/venvs/mujoco/bin/python /tmp/pipwheel/pip-*.whl/pip install --no-index /tmp/pipwheel/pip-*.whl
+#   ~/venvs/mujoco/bin/python -m pip install -r ~/ros2_ws/src/throw_robot/tools/physics_requirements.txt
+# (With sudo + python3.12-venv installed, the first three lines become: /usr/bin/python3 -m venv ~/venvs/mujoco)
+# pip warns that launch-ros / generate-parameter-library-py miss setuptools/jinja2/...: those are ROS packages seen
+# through PYTHONPATH, not used here -> harmless.
+#
+# Use (ROS sourced, for xacro + the robot descriptions):
+#   ~/venvs/mujoco/bin/python ~/ros2_ws/src/throw_robot/tools/physics_throw.py --help
+#   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 ~/venvs/mujoco/bin/python -m pytest test/test_physics_throw.py
+mujoco==4.2.0
+numpy==2.5.5
+scipy==1.18.1
+PyYAML==6.0.5
+matplotlib==3.11.2
+coacd==1.0.14
+pytest==9.2.0

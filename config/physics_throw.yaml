@@ -1,0 +1,56 @@
+# Physics replay settings for tools/physics_throw.py (MuJoCo). NOT a throw_node params file: the throw itself
+# (poses, timings, release velocities) always comes from a throw_*.yaml, given with --config.
+# ASSUMED = a guess, measure the real thing and replace it. Units: m, kg, s, N.
+
+ball:
+  radius: 0.020          # ASSUMED (real ball not measured). Must be < 0.025: Hand-E opens only 50 mm in total
+  mass: 0.030            # ASSUMED
+  # Ball centre along tool0 z. The finger pads span 0.116 .. 0.158 m, so 0.137 = ball centred on the pads.
+  # design_throw / tune_throw put the ball at 0.157 (= pad tips); the report says how much that difference moves
+  # the landing point.
+  center_offset: 0.137
+  # Rolling friction (3rd value, m) stops a ball rolling forever on the return mechanism; torsional (2nd) stops it
+  # spinning on the spot. The sliding value (1st) is low on purpose: MuJoCo takes the LARGER value of the two
+  # touching surfaces, so finger and scene friction below decide.
+  friction: [0.1, 0.005, 0.0001]
+  air_drag: false        # false = vacuum, like design_throw / tune_throw; true = MuJoCo's air model (1.2 kg/m^3)
+
+gripper:
+  # Command sent -> fingers START moving (s). PRELIMINARY REAL value: mean of only 5 opens at 10 Hz (2026-12-16).
+  # Override per run with --gripper-delay.
+  delay: 0.25
+  finger_speed: 0.15     # m/s per finger = Hand-E maximum (robotiq_hande_driver always sends speed 255)
+  force: 185.0           # N per finger = Hand-E maximum (the driver sends force 255 unless the goal sets effort)
+  pad_friction: 0.8      # ASSUMED (aluminium finger on a rubber ball)
+  # Ball squash under the pads, N/m: 3e5 -> the pads sink ~1.3 mm into the ball at 185 N. Matters for the release
+  # (the fingers must first travel that far before the ball is free). ASSUMED: squeeze the real ball to compare.
+  ball_stiffness: 3.0e5
+
+scene:
+  # Infinite plane under everything, height in base_link (0 = robot mounting plane = table top here).
+  floor_height: 0.0
+  friction: 0.6          # ASSUMED, floor and return mechanism
+  # Contact softness (time constant s, damping ratio) for ball <-> floor/mechanism: damping ratio 1 = no bounce,
+  # smaller = bouncier (0.2 ~ rubber ball). Tune by dropping the real ball from a known height.
+  solref: [0.01, 0.5]
+
+  return_mechanism:
+    file: ''             # path to the STL ('' = none yet). ~ is allowed. Override per run with --stl FILE
+    units: mm            # mm or m: CAD tools usually export mm
+    # Frame the position/rotation below are given in:
+    #   base_link = ROS / RViz (what the designer and this tool use)
+    #   base      = the PENDANT's "Base" feature (UR controller): x and y point the other way (rotated 180 deg
+    #               about z). Handy if you measure points by jogging the TCP there and reading X/Y/Z.
+    frame: base_link
+    position: [0.0, 0.0, 0.0]   # m: where the STL's own origin (0,0,0) goes in that frame
+    rpy_deg: [0.0, 0.0, 0.0]    # rotation about that frame's x, then y, then z (fixed axes, like URDF rpy)
+    # MuJoCo collides CONVEX shapes only (a chute would be filled in), so the STL is split into convex parts
+    # (coacd, cached in ~/throw_physics/cache). Smaller threshold = more, closer-fitting parts, slower split.
+    decomposition_threshold: 0.05
+
+sim:
+  timestep: 0.0005       # s. Smaller = stiffer contacts allowed, slower
+  start: pick            # pick = ball grasped at the pick pose, full transfer to the windup first; windup = skip it
+  settle: 0.5            # s at the start pose before anything moves (grip check: the ball must not slide out)
+  return_to_pick: true   # after the follow, move back to pick like throw_node (arm vs mechanism on the way back)
+  after: 3.0             # s simulated after the arm is back (does the ball roll back to the pick?)

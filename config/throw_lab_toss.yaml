@@ -5,7 +5,8 @@
 # FAST throw: target 1.50 m / height 0.00 m, release -30.0 deg at 1.76 m/s, elbow branch positive.
 # arm.max_joint_velocity 1.3 (swing peak 1.26 rad/s). Only works at 100 % speed slider (the slider scales every velocity).
 # Transfer moves are timed for 1.0 rad/s.
-# gripper.latency 0.25 s = PRELIMINARY: mean of only 5 real opens at 10 Hz (2026-12-16). Measure >= 20 pairs, then update.
+# gripper.latency 0.07 s = real open delay at gripper_frequency_hz:=50 (20 pairs 2026-12-21: mean 68 ms, std 11).
+# At the default 10 Hz the delay is ~0.27 s -> start lab.launch.py with gripper_frequency_hz:=50 for this value.
 # Use ONLY with the lab supervisor's OK: check_throw with this file -> simulation -> real robot.
 throw_node:
   ros__parameters:
@@ -20,7 +21,7 @@ throw_node:
       joint: robotiq_hande_left_finger_joint
       open_position: 0.025
       closed_position: 0.0
-      latency: 0.25
+      latency: 0.07
       timeout: 5.0
     release:
       trigger: joint_states
