@@ -53,6 +53,9 @@ I (Azamat) am learning ROS 2 while building this: explain *why*, not only *what*
                                   2026-12-17: qd x1.15, T/1.15, same path, peak 1.26, limit 1.3, ball 2.03 m/s,
                                   model lands 1.58 m; mock READY, exit 0, RELEASE ERROR +0.29 ms); mock only
     config/throw_lab_toss_slow.yaml <- GENERATED (--out-yaml-slow): same toss at 86 % (<= 1.0 rad/s), ~8 cm short
+    config/throw_lab_toss_fast.yaml <- WORKING REAL SETUP (2026-12-21, supervisor OK): throw_lab_toss.yaml + swing.speed_scale
+                                  1.3 + max_joint_velocity 1.7 + max_joint_acceleration 8.5 (test: = the -p overrides);
+                                  needs gripper_frequency_hz:=50 (latency 0.07); motion changes -> toss.yaml, copy here
     config/throw_lab_toss_low.yaml <- GENERATED (2026-12-21, --style toss --min-flight 0.3 --vt-ratio 1.5 1.5): low, close,
                                   constant-speed release (spread +-50 ms 2.3 cm vs 9.1), 1.4 rad/s; real: landed
                                   1.20-1.25 m (model 1.41-1.47) -> not used; the working setup is toss x1.3
@@ -639,7 +642,7 @@ Before the first motion (when allowed):
       it then opens; close "stalled" at the OPEN position -> Abort "gripper stuck". Real open delay 2026-12-21
       (10 Hz, 20 pairs x2): mean 259 / 275 ms; toss_slow at 100 % + latency 0.25 landed 1.37 m (model 1.42 on time).
 - [x] WORKING REAL SETUP (me, 2026-12-21, "works consistently, 3 out of 3"): lab.launch.py gripper_frequency_hz:=50
-      + throw_lab_toss.yaml (file latency now 0.07 = real 50 Hz open mean 68 ms, std 11; was 275/53 at 10 Hz) +
+      + throw_lab_toss.yaml (SAVED as config/throw_lab_toss_fast.yaml; file latency now 0.07 = real 50 Hz open mean 68 ms, std 11; was 275/53 at 10 Hz) +
       `-p swing.speed_scale:=1.3 -p arm.max_joint_velocity:=1.7 -p arm.max_joint_acceleration:=8.5` (peak 1.64 rad/s,
       8.2 rad/s^2; limits = command line only, file still 1.3 / 5.0; supervisor OK, confirmed by me 2026-12-21). Trial rows 33-36, RELEASE ERROR -0.1..+0.5 ms,
       measured lift speed at release 1.51 vs planned 1.64 (-8 %, same ratio at every k). Grip at 50 Hz: fingers stop

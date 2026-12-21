@@ -336,8 +336,20 @@ def test_speed_scale_over_the_limits_is_refused_with_the_largest_that_fits():
             load_config('throw_lab_toss.yaml', f'swing.speed_scale:={bad}')
 
 
+
+def test_toss_fast_file_is_the_toss_with_the_real_lab_knobs():
+    # the working real setup 2026-12-21 = the toss file + -p swing.speed_scale:=1.3 -p arm.max_joint_velocity:=1.7
+    # -p arm.max_joint_acceleration:=8.5: same scaled swing, same path, same limits
+    fast = load_config('throw_lab_toss_fast.yaml')
+    cmd = load_config('throw_lab_toss.yaml', 'swing.speed_scale:=1.3', 'arm.max_joint_velocity:=1.7',
+                      'arm.max_joint_acceleration:=8.5')
+    for key in ('poses', 'timing', 'release_vel', 'design', 'peak', 'acc', 'max_acc', 'heights'):
+        assert fast[key] == cmd[key], key
+    assert fast['peak'] == pytest.approx(1.64, abs=0.01) and fast['acc'] == pytest.approx(8.18, abs=0.01)
+
 @pytest.mark.parametrize('name', ['throw_lab.yaml', 'throw_lab_fast.yaml', 'throw_lab_flip_slow.yaml',
-                                  'throw_lab_toss.yaml', 'throw_lab_toss_slow.yaml', 'throw_sim.yaml'])
+                                  'throw_lab_toss.yaml', 'throw_lab_toss_slow.yaml', 'throw_lab_toss_fast.yaml',
+                                  'throw_lab_toss_low.yaml', 'throw_sim.yaml'])
 def test_every_config_fits_its_acceleration_limit(name):
     c = load_config(name)
     assert c['acc'] <= c['max_acc']
