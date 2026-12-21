@@ -653,6 +653,13 @@ Before the first motion (when allowed):
       at 12.5 mm on the ball ("Grasp OK stalled") vs 0.0 mm at 10 Hz in the morning (no ball at 50 Hz: 0.49 mm).
       Real landings ~25 cm short of the model at k 1.0 (1.30 vs 1.58; low toss 1.20-1.25 vs 1.41-1.47) -> model
       lands k 1.3 at 1.75. throw_lab_toss_low.yaml (low/close/constant-speed, 1.4 rad/s) tried, too short, untracked.
+- [x] PICK + SWING TWEAK (me, 2026-12-21) in throw_lab_toss.yaml AND throw_lab_toss_fast.yaml (keep both equal, test):
+      pick taught on the pendant [4.4455, -0.7177, 1.3453, -2.3778, 4.7077, 3.0892328] (ball 1.10 m out, was 0.67).
+      Ball bounced out of the funnel ramp -> "a bit further, same speed": whole swing +0.10 rad shoulder_lift, elbow
+      release velocity -0.1613 -> +0.4615 (windup/follow elbow keep its constant-acceleration shape) = same peak joint
+      speed 1.64 / acc 8.18; model x1.3 +8.9 cm (1.749 -> 1.838), release 1.28 m high (was 1.36), ball 3.28 m/s (2.62),
+      arrives 5.99 m/s (5.80; 5.2 of it is the fall -> slower arrival needs a LOWER release). Follow pose ball 1.04 m
+      high (was 1.20). Physics replay 1.793 m (model 1.799). Real result: not yet. Revert = git revert this commit.
 - [ ] Lab: tune the toss with tune_throw (2-3 throws at each of 2-3 latencies, land, suggest); supervisor: raise
       arm.max_joint_acceleration above 5.0 if more speed is needed (toss has only 1.6 % headroom)
 - [x] (b) below: MuJoCo physics replay tools/physics_throw.py + venv ~/venvs/mujoco (2026-12-20, 7 tests)

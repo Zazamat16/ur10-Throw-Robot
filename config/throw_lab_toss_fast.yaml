@@ -19,6 +19,12 @@
 # PICK CHANGED 2026-12-21 (my request): pendant angles base 254.71 shoulder -41.12 elbow 77.08 wrist1 -136.24
 # wrist2 269.73 wrist3 177.00 deg (ball 1.10 m from the base axis, was 0.67 m; old pick [4.45, -1.186, 2.13,
 # -2.39, 4.71, 3.0892328]). windup / release / follow and the swing UNCHANGED.
+# SWING TWEAKED 2026-12-21 (my request: land a bit further, same joint speeds; revert = git): whole swing tilted
+# +0.10 rad at shoulder_lift (windup/release/follow), elbow joins the throw (release velocity -0.1613 -> +0.4615,
+# windup/follow elbow moved to keep its constant-acceleration shape). Same peak joint speed + acceleration.
+# Model at x1.3: +8.9 cm, release 1.28 m high (was 1.36), ball 3.28 m/s (was 2.62), arrives 5.99 m/s (was 5.80).
+# Old swing: windup [4.45, -1.3145, 0.3951, -3.7045, ..] release [4.45, -1.04, 0.36, -3.43, ..]
+# follow [4.45, -0.8753, 0.339, -3.2653, ..], elbow_joint -0.1613.
 throw_node:
   ros__parameters:
     cycles: 1
@@ -43,14 +49,14 @@ throw_node:
       ball_radius: 0.025
     poses:
       pick: [4.4455, -0.7177, 1.3453, -2.3778, 4.7077, 3.0892328]
-      windup: [4.45, -1.3145, 0.3951, -3.7045, 4.71, 3.0892328]
-      release: [4.45, -1.04, 0.36, -3.43, 4.71, 3.0892328]
-      follow: [4.45, -0.8753, 0.339, -3.2653, 4.71, 3.0892328]
+      windup: [4.4500, -1.2145, 0.2596, -3.7045, 4.7100, 3.0892328]
+      release: [4.4500, -0.9400, 0.3600, -3.4300, 4.7100, 3.0892328]
+      follow: [4.4500, -0.7753, 0.4201, -3.2653, 4.7100, 3.0892328]
     swing:
       speed_scale: 1.3
       release_velocity:
         shoulder_lift_joint: 1.2627
-        elbow_joint: -0.1613
+        elbow_joint: 0.4615
         wrist_1_joint: 1.2627
     timing:
       to_pick: 4.0
